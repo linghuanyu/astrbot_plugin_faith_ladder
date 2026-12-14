@@ -787,3 +787,67 @@ class TestBroadcastThrottle:
         await svc.leave(GROUP, _pid("甲"))
         again = await svc.create(GROUP, _pid("甲"), "甲", capacity=3)
         assert len(again.broadcasts) == 1
+
+
+@pytest.mark.asyncio
+async def test_drop_absent_member_promotes_and_is_idempotent(ctx):
+    db, svc, config, clock = ctx
+    await db.set_player_qq(GROUP, _pid("甲"), "10001")
+    await db.set_player_qq(GROUP, _pid("乙"), "10002")
+    assert (await svc.create(GROUP, "10001", "甲", capacity=2)).ok
+    assert (await svc.join(GROUP, "10002", "乙")).ok
+
+    assert await svc.drop_absent_member(GROUP, "10001") is True
+    team = await db.get_player_active_wish_team(GROUP, "10002")
+    assert team and team["leader_id"] == "10002"
+    assert "甲" not in [m["player_name"] for m in team["members"]]
+
+    assert await svc.drop_absent_member(GROUP, "10001") is False
+
+
+@pytest.mark.asyncio
+async def test_random_self_rolls_back_leave_when_join_fails(ctx, monkeypatch):
+    from astrbot_plugin_faith_ladder.wish_service import WishOutcome
+
+    db, svc, config, clock = ctx
+    assert (await svc.create(GROUP, _pid("甲"), "甲", capacity=2)).ok
+    await svc.create(GROUP, _pid("乙"), "乙", capacity=3)
+    before = await db.get_player_active_wish_team(GROUP, _pid("甲"))
+
+    async def fail_join(*args, **kwargs):
+        return WishOutcome(False, "full", "队伍已满")
+
+    monkeypatch.setattr(svc, "_join_team", fail_join)
+    outcome = await svc.random_self(GROUP, _pid("甲"), "甲")
+    assert outcome.ok is False
+    after = await db.get_player_active_wish_team(GROUP, _pid("甲"))
+    assert after and after["team_id"] == before["team_id"]
+
+
+@pytest.mark.asyncio
+async def test_tick_skips_identity_blocked_group(ctx, monkeypatch):
+    db, svc, config, clock = ctx
+    called = []
+
+    async def fake_open(group_id):
+        called.append(group_id)
+        return []
+
+    monkeypatch.setattr(db, "get_open_wish_teams", fake_open)
+    db._blocked_groups.add(GROUP)
+    await svc.tick()
+    assert GROUP not in called
+
+
+@pytest.mark.asyncio
+async def test_tick_isolates_group_failure(ctx, monkeypatch):
+    db, svc, config, clock = ctx
+    config["wish_groups"] = [GROUP, OTHER_GROUP]
+
+    async def fake_open(group_id):
+        if group_id == GROUP:
+            raise RuntimeError("bad data")
+        return []
+
+    monkeypatch.setattr(db, "get_open_wish_teams", fake_open)
+    assert await svc.tick() == []

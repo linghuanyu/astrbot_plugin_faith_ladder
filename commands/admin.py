@@ -141,23 +141,11 @@ class AdminCommandsMixin:
 
         if action == "reset" and len(parts) >= 2:
             target_name = parts[1]
-            target_player = await self.db_manager.get_player_by_name(group_id, target_name)
-            if not target_player:
-                yield event.plain_result(f"在本宇宙未寻找到（{target_name}）")
-                return
-            init_ladder = constants.INIT_LADDER_SCORE
-            init_pilgrimage = constants.INIT_PILGRIMAGE_SCORE
-            updated = await self.db_manager.update_scores(
-                group_id, target_player.player_id,
-                -target_player.ladder_score + init_ladder,
-                -target_player.pilgrimage_score + init_pilgrimage,
-                user_id, "管理员重置"
+            ok, message = await self.ladder_service.reset_scores(
+                group_id, target_name, user_id,
             )
-            if not updated:
-                yield event.plain_result(f"重置 {target_name} 失败：该玩家已不在本宇宙。")
-                return
-            self.ladder_service.invalidate_leaderboard_cache(group_id)
-            yield event.plain_result(f"已重置玩家 {target_name} 的积分（天梯: {init_ladder}, 觐见: {init_pilgrimage}）。")
+            yield event.plain_result(message)
+            return
 
         elif action == "resetall":
             # 影响全群玩家，要求二次确认，避免一条误发就重置所有人
@@ -384,16 +372,14 @@ class AdminCommandsMixin:
         yield event.plain_result(text)
 
     async def _group_member_change_impl(self, event: "AstrMessageEvent"):
-        """监听群成员变动事件，自动同步白名单。（注册在 main.py）"""
+        """监听群成员变动：白名单自动同步 + 离群成员移出祈愿队。（注册在 main.py）"""
         try:
             # 检查是否为 aiocqhttp 的 notice 事件
             raw = getattr(event.message_obj, 'raw_message', None) or {}
             notice_type = raw.get('notice_type', '')
             group_id = str(raw.get('group_id', ''))
             user_id = str(raw.get('user_id', ''))
-
-            target_group = self._cfg("auto_whitelist_group")
-            if not target_group or group_id != target_group or not user_id:
+            if not group_id or not user_id:
                 return
 
             # 白名单自动同步跟着群访问控制走：插件没启用的群不该动它的成员
@@ -407,10 +393,17 @@ class AdminCommandsMixin:
             if user_id == bot_id:
                 return
 
-            if notice_type == 'group_increase':
-                await self._handle_auto_whitelist(user_id, "join")
-            elif notice_type == 'group_decrease':
-                await self._handle_auto_whitelist(user_id, "leave")
+            if notice_type == 'group_decrease':
+                # 祈愿清理不依赖 auto_whitelist_group：只要插件在该群启用就做
+                try:
+                    await self.wish_service.drop_absent_member(group_id, user_id)
+                except Exception as e:
+                    logger.error(f"[Wish] 退群清理祈愿队伍失败 {user_id}: {e}")
+                if self._cfg("auto_whitelist_group") == group_id:
+                    await self._handle_auto_whitelist(user_id, "leave")
+            elif notice_type == 'group_increase':
+                if self._cfg("auto_whitelist_group") == group_id:
+                    await self._handle_auto_whitelist(user_id, "join")
         except Exception as e:
             logger.error(f"[AutoWhitelist] 处理成员变动事件失败: {e}")
 

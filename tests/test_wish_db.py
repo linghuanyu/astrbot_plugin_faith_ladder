@@ -30,11 +30,16 @@ TEAM_NAME = "09月28日祈愿试炼"
 # 默认限额：群内同时 2 支招募中、每人每天 1 次、本群每天 4 次
 LIMITS = dict(recruiting_limit=2)
 
+# 祈愿写入口会校验玩家行存在；DB 级测试直接构造队伍，需要先铺好这些玩家。
+ROSTER = ("甲", "乙", "丙", "丁", "戊", "己")
+
 
 @pytest_asyncio.fixture
 async def db(temp_data_dir):
     dbm = DatabaseManager(temp_data_dir)
     await dbm.initialize()
+    for name in ROSTER:
+        await dbm.upsert_player(GROUP, f"name:{name}", name)
     yield dbm
     await dbm.close()
 
@@ -546,3 +551,21 @@ class TestStatusPrimitives:
         assert await db._wish_trim_statuses(GROUP, "name:甲", 1) == 1
         remaining = sorted(s["status_name"] for s in await _statuses(db, "甲"))
         assert remaining == ["诸神的状态", "队伍二"]
+
+
+@pytest.mark.asyncio
+async def test_create_rejects_deleted_leader(db):
+    assert await db.delete_player(GROUP, "name:甲")
+    team_id, code = await _create(db, leader="甲")
+    assert team_id is None and code == "player_gone"
+    assert not await db.get_open_wish_teams(GROUP)
+
+
+@pytest.mark.asyncio
+async def test_join_rejects_deleted_player_without_ghost_member(db):
+    team_id, code = await _create(db, leader="甲", capacity=3)
+    assert code == "ok"
+    assert await db.delete_player(GROUP, "name:乙")
+    code, _ = await _join(db, team_id, "乙")
+    assert code == "player_gone"
+    assert "乙" not in await _member_names(db, team_id)

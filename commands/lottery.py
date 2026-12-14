@@ -91,9 +91,6 @@ class LotteryCommandsMixin:
                 yield event.plain_result(gate_msg)
             return
         group_id = self._lottery_group_id(event)
-        if not group_id:
-            yield event.plain_result(messages.GROUP_ONLY)
-            return
         player = await self._resolve_self_player(event)
         if not player:
             yield event.plain_result(self._lottery_unbound())
@@ -177,9 +174,6 @@ class LotteryCommandsMixin:
             yield event.plain_result(PERMISSION_DENIED["god_only"])
             return
         group_id = self._lottery_group_id(event)
-        if not group_id:
-            yield event.plain_result(messages.GROUP_ONLY)
-            return
 
         # 目标解析成功前不占冷却：用法写错或目标不存在不该烧掉 600 秒。
         target, error = await self._resolve_record_target(
@@ -260,9 +254,6 @@ class LotteryCommandsMixin:
             yield event.plain_result(PERMISSION_DENIED["god_only"])
             return
         group_id = self._lottery_group_id(event)
-        if not group_id:
-            yield event.plain_result(messages.GROUP_ONLY)
-            return
         cd_key = f"{group_id}:lottery_list"
         blocked, cd_msg = cooldown_check(
             self.cooldown_manager, cd_key,
@@ -326,9 +317,6 @@ class LotteryCommandsMixin:
             yield event.plain_result(PERMISSION_DENIED["god_only"])
             return
         group_id = self._lottery_group_id(event)
-        if not group_id:
-            yield event.plain_result(messages.GROUP_ONLY)
-            return
 
         args = self._lottery_args(
             event, "重置抽奖概率", "重置抽奖投入", "resetlotteryrate"
@@ -358,9 +346,6 @@ class LotteryCommandsMixin:
                 yield event.plain_result(gate_msg)
             return
         group_id = self._lottery_group_id(event)
-        if not group_id:
-            yield event.plain_result(messages.GROUP_ONLY)
-            return
         player = await self._resolve_self_player(event)
         if not player:
             yield event.plain_result(self._lottery_unbound())

@@ -185,6 +185,15 @@ class TestDatabaseManager:
         assert updated.class_ == "战士"
         assert updated.faith == "虚无"
 
+    async def test_set_player_class_without_faith_keeps_existing(self, db_manager):
+        """只改职业时不能把并发写入的命途覆盖回旧值。"""
+        await db_manager.upsert_player("g1", "u1", "TestPlayer")
+        await db_manager.set_player_class("g1", "u1", "法师", "存在")
+        updated = await db_manager.set_player_class("g1", "u1", "战士")
+
+        assert updated.class_ == "战士"
+        assert updated.faith == "存在"
+
 
 @pytest.mark.asyncio
 class TestWhitelistOperations:

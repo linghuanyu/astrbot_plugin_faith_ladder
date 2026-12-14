@@ -60,6 +60,13 @@ class GiftService:
             return GiftSendOutcome(False, "same_player", "不能赠送给自己。")
 
         base_name, input_grade = parse_item_full_name(raw_item_name)
+
+        # 过期 pending 的退款先独立提交。若放进本次赠送事务里，新赠送因储物已满、
+        # 点数不足等失败时会连带回滚旧退款，旧 pending 会继续把接收方锁住。
+        pending = await self.db.get_pending_gift(group_id, receiver_id)
+        if pending and self._expired(pending, constants.GIFT_TIMEOUT_SECONDS):
+            await self.settle(group_id, receiver_id, pending["gift_id"], "timeout")
+
         try:
             async with self.db.transaction_savepoint():
                 receiver = await self.db.get_player(group_id, receiver_id)
@@ -73,9 +80,7 @@ class GiftService:
                 if not sender or sender.player_name != sender_name or receiver.player_name != receiver_name:
                     return GiftSendOutcome(False, "not_found", "玩家信息已变动，请重新赠送。")
                 pending = await self.db.get_pending_gift(group_id, receiver_id)
-                if pending and self._expired(pending, constants.GIFT_TIMEOUT_SECONDS):
-                    await self.settle(group_id, receiver_id, pending["gift_id"], "timeout")
-                elif pending:
+                if pending:
                     return GiftSendOutcome(
                         False, "pending_exists",
                         f"{receiver_name} 有未处理的赠送，请先接受或拒绝后再发起新的赠送。",

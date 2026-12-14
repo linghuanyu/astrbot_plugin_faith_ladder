@@ -358,3 +358,30 @@ class TestLadderCooldownNotice:
         assert second == [], "同一冷却窗口内第二次起静默"
         assert second_event.stopped is True
         assert host.ladder_service.calls == []
+
+
+@pytest.mark.asyncio
+async def test_reset_scores_uses_transaction(db_manager):
+    """管理端重置：事务内重读后写回初始分，并记录准确增量。"""
+    from astrbot_plugin_faith_ladder import constants
+
+    service = LadderService(db_manager)
+    await db_manager.upsert_player("g1", "u1", "Alice")
+    await db_manager.update_scores("g1", "u1", 123, 45, "op")
+
+    ok, message = await service.reset_scores("g1", "Alice", "op")
+    assert ok and "已重置" in message
+    player = await db_manager.get_player("g1", "u1")
+    assert (player.ladder_score, player.pilgrimage_score) == (
+        constants.INIT_LADDER_SCORE, constants.INIT_PILGRIMAGE_SCORE,
+    )
+    async with db_manager._db.execute(
+        "SELECT ladder_change, pilgrimage_change FROM score_history "
+        "WHERE player_id='u1' ORDER BY id DESC LIMIT 1"
+    ) as cur:
+        assert await cur.fetchone() == (
+            -123, -45,
+        )
+
+    missing, message = await service.reset_scores("g1", "Ghost", "op")
+    assert not missing and "未寻找到" in message

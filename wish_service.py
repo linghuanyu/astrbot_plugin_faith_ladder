@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Callable, List, Optional, Tuple
@@ -34,6 +35,8 @@ from astrbot_plugin_faith_ladder.messages import PLAYER_NOT_FOUND
 from astrbot_plugin_faith_ladder.plugin_config import cfg_get
 from astrbot_plugin_faith_ladder.wish_messages import pick_wish_line
 from astrbot_plugin_faith_ladder.text_utils import render_template
+
+logger = logging.getLogger(__name__)
 
 # 周一 … 周日（datetime.weekday() 的 0..6）
 WEEKDAY_LABELS = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
@@ -70,6 +73,14 @@ class WishOutcome:
     code: str
     reply: str = ""
     broadcasts: List[str] = field(default_factory=list)
+
+
+class _WishJoinFailed(Exception):
+    """random_self 内部：入队失败时必须回滚同一事务里先前的退队。"""
+
+    def __init__(self, outcome: WishOutcome):
+        super().__init__(outcome.code)
+        self.outcome = outcome
 
 
 class WishService:
@@ -124,6 +135,11 @@ class WishService:
     def groups(self) -> List[str]:
         raw = self._cfg("wish_groups") or []
         return [str(g).strip() for g in raw if str(g).strip()]
+
+    def _identity_blocked(self, group_id: str) -> bool:
+        """身份冲突群暂停一切祈愿写操作（命令层 gate 之外的后台入口）。"""
+        check = getattr(self.db, 'identity_blocked', None)
+        return bool(check and check(group_id))
 
     def weekly_limits(self) -> List[int]:
         """名额表：索引 0..6 = 周一..周日，值 = 该日期允许成功发车的队伍数（0 = 不安排）。
@@ -436,6 +452,7 @@ class WishService:
             "already_in_team": "你已经有队伍在招募了。先「祈愿退出」再来发起。",
             "too_many_teams": "本群同时最多 2 支队伍在招募，等其中一支发车或解散后再发起。",
             "name_taken": "队名已被占用（同名队伍太多），请诸神改名后再试。",
+            "player_gone": "玩家信息已变动（可能刚被删号或换绑），请重试。",
         }.get(code, f"发起失败（{code}）。")
 
     async def join(
@@ -523,6 +540,10 @@ class WishService:
             return WishOutcome(
                 False, code, "你已经有队伍了。先「祈愿退出」再加入别的队伍。"
             )
+        if code == "player_gone":
+            return WishOutcome(
+                False, code, "玩家信息已变动（可能刚被删号或换绑），请重新发送指令。"
+            )
         if code == "no_slot":
             return WishOutcome(
                 False, code,
@@ -559,6 +580,26 @@ class WishService:
             "你当前没有招募中的队伍可退。\n"
             "（已发车的队伍名单由诸神调整：祈愿管理 移出 / 换人）",
         )
+
+    async def drop_absent_member(self, group_id: str, qq_id: str) -> bool:
+        """群成员被踢/退群时，把它移出活动祈愿队（幂等）。
+
+        招募中与已发车窗口都处理；队长离开时由最早加入的剩余成员接任，
+        空队解散。未绑定 QQ 或不在队里返回 False，不产生副作用。
+        """
+        player = await self.db.get_player_by_qq(group_id, str(qq_id))
+        if not player:
+            return False
+        team = await self.db.get_player_active_wish_team(group_id, player.player_id)
+        if not team:
+            return False
+        code, _ = await self.db.remove_wish_team_member(
+            team["team_id"], group_id, player.player_id
+        )
+        if code != "ok":
+            return False
+        logger.info(f"[Wish] 群成员离群，已移出祈愿队: {player.player_name} ({qq_id})")
+        return True
 
     async def list_open(self, group_id: str) -> WishOutcome:
         """大厅：本群招募中的队伍 + 今日名额。"""
@@ -644,8 +685,17 @@ class WishService:
 
         team = min(candidates, key=self.join_preference)
         if current is not None:
-            # 自己的独苗队伍先解散，否则「一人一队」会把自己挡在门外
-            await self.db.leave_wish_team(group_id, player_id)
+            # 退队与入队必须同一事务：入队失败（满员/名额关闭/玩家变动）时
+            # 要能回滚退队，不能把玩家自己的独苗队伍先弄丢。
+            try:
+                async with self.db.transaction():
+                    await self.db.leave_wish_team(group_id, player_id)
+                    outcome = await self._join_team(group_id, team, player_id, player_name)
+                    if not outcome.ok:
+                        raise _WishJoinFailed(outcome)
+                    return outcome
+            except _WishJoinFailed as failed:
+                return failed.outcome
         return await self._join_team(group_id, team, player_id, player_name)
 
     # ── 诸神侧 ──
@@ -855,6 +905,10 @@ class WishService:
             return WishOutcome(
                 False, code, f"{in_name} 身上已有名为「{team['name']}」的状态。"
             )
+        if code == "player_gone":
+            return WishOutcome(
+                False, code, f"{in_name} 的玩家信息已变动（可能刚被删号或换绑），请重试。"
+            )
         if code != "ok":
             return WishOutcome(False, code, f"换人失败（{code}）。")
 
@@ -1027,10 +1081,18 @@ class WishService:
         兜底，而且不报错（有测试专门钉住这条）。
         """
         out: List[Tuple[str, str]] = []
+        blocked_groups = [g for g in self.groups() if self._identity_blocked(g)]
 
         minutes = self.disband_minutes()
         if minutes > 0:
-            for team in await self.db.disband_stale_wish_teams(_utc_cutoff(minutes)):
+            try:
+                stale_teams = await self.db.disband_stale_wish_teams(
+                    _utc_cutoff(minutes), exclude_groups=blocked_groups,
+                )
+            except Exception as e:
+                logger.error(f"[Wish] 超时解散扫描失败，本轮跳过: {e}")
+                stale_teams = []
+            for team in stale_teams:
                 if not team["members"]:
                     continue  # 空队不吵人
                 if str(team["group_id"]) not in self.groups():
@@ -1046,28 +1108,36 @@ class WishService:
         cutoff = _utc_cutoff(remind) if remind > 0 else None
 
         for group_id in self.groups():
-            teams = await self.db.get_open_wish_teams(group_id)
-            if not teams:
+            if self._identity_blocked(group_id):
+                logger.debug(f"[Wish] 群 {group_id} 身份数据冲突，跳过本轮定时处理")
                 continue
-
-            out.extend(await self._sweep_exhausted_slots(group_id, teams))
-
-            if cutoff is None:
-                continue
-            for team in teams:
-                if len(team["members"]) >= team["capacity"]:
+            try:
+                teams = await self.db.get_open_wish_teams(group_id)
+                if not teams:
                     continue
-                if not await self.db.claim_wish_reminder(team["team_id"], cutoff):
-                    continue  # 这个窗口已经被别的 tick 认领过了
-                limit, used = await self.slot_quota(group_id, team["slot_date"])
-                text = self._line(
-                    "remind", team=team["name"], count=len(team["members"]),
-                    capacity=team["capacity"],
-                    missing=team["capacity"] - len(team["members"]),
-                    minutes=remind,
-                )
-                if text:
-                    out.append((group_id, f"{text}\n{self._quota_text(team['slot_date'], limit, used)}"))
+
+                out.extend(await self._sweep_exhausted_slots(group_id, teams))
+
+                if cutoff is None:
+                    continue
+                for team in teams:
+                    if len(team["members"]) >= team["capacity"]:
+                        continue
+                    if not await self.db.claim_wish_reminder(team["team_id"], cutoff):
+                        continue  # 这个窗口已经被别的 tick 认领过了
+                    limit, used = await self.slot_quota(group_id, team["slot_date"])
+                    text = self._line(
+                        "remind", team=team["name"], count=len(team["members"]),
+                        capacity=team["capacity"],
+                        missing=team["capacity"] - len(team["members"]),
+                        minutes=remind,
+                    )
+                    if text:
+                        out.append((group_id, f"{text}\n{self._quota_text(team['slot_date'], limit, used)}"))
+            except Exception as e:
+                # 一个群的数据/配置出错不能阻断后面所有群的提醒与兜底。
+                logger.error(f"[Wish] 群 {group_id} 定时处理失败: {e}")
+                continue
         return out
 
     async def _sweep_exhausted_slots(self, group_id: str, teams: List[dict]) -> List[Tuple[str, str]]:

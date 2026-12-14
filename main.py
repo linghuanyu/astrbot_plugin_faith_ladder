@@ -76,7 +76,7 @@ except ImportError as e:
     "astrbot_plugin_faith_ladder",
     "custom",
     "双积分排名插件，登神之路+觐见之梯双榜展示，支持弃誓/立誓系统、批量录入、道具储物空间与赠送（手续费）、全群累计抽奖概率与诸神管理、祈愿试炼组队、QQ群管指令，文案取《诸神愚戏》原文用词，适用于社群活动积分管理。仅支持群聊使用。",
-    "4.1.6"
+    "4.1.7"
 )
 class FaithLadderPlugin(
     ScoreboardCommandsMixin,
@@ -145,6 +145,7 @@ class FaithLadderPlugin(
             get_faith_fn=self._get_god_faith,
             # 群访问控制/功能开关与插件侧共用同一个闸门
             gate_fn=self._gate,
+            drop_member_fn=self.wish_service.drop_absent_member,
         )
 
         # 祷词触发缓存
@@ -553,7 +554,7 @@ class FaithLadderPlugin(
     @filter.command("绑定QQ", alias={"bindqq", "绑定qq"})
     async def cmd_bind_qq(self, event: AstrMessageEvent):
         """为指定玩家绑定 QQ（诸神权限）。
-        格式：绑定QQ @用户 或 绑定QQ <玩家名>
+        格式：绑定QQ @用户（只认 @，不支持按玩家名反查）
         一个 QQ 在同一群只能绑定一个玩家。"""
         async for result in self._bind_qq_impl(event):
             yield result

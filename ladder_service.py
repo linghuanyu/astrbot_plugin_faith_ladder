@@ -9,6 +9,7 @@ from typing import Optional, List, Dict, Any, Tuple, Callable, Awaitable
 from astrbot_plugin_faith_ladder import constants
 from astrbot_plugin_faith_ladder.models import Player, VALID_CLASSES, VALID_PATHS, FAITH_TO_PATH
 from astrbot_plugin_faith_ladder.db_manager import DatabaseManager
+from astrbot_plugin_faith_ladder.player_ids import is_canonical_qq
 from astrbot_plugin_faith_ladder.faith_messages import OATH_TEXTS
 from astrbot_plugin_faith_ladder.message_formatter import (
     format_leaderboard,
@@ -294,8 +295,8 @@ class LadderService:
         if not existing:
             return False, PLAYER_NOT_FOUND.format(name=player_name)
 
-        # Set class only
-        updated = await self.db.set_player_class(group_id, player_id, class_name, existing.faith)
+        # Set class only（不把读到的旧 faith 一起写回，避免覆盖并发立誓）
+        updated = await self.db.set_player_class(group_id, player_id, class_name, None)
         if not updated:
             return False, "设置失败，请重试。"
 
@@ -318,15 +319,21 @@ class LadderService:
             return False, f"无效命途: {faith_name}。可选: {'/'.join(VALID_PATHS)}"
 
         # Check player exists
-        player = await self.db.get_player_by_name(group_id, player_name)
-        if not player:
-            return False, PLAYER_NOT_FOUND.format(name=player_name)
+        try:
+            async with self.db.transaction():
+                player = await self.db.get_player_by_name(group_id, player_name)
+                if not player:
+                    return False, PLAYER_NOT_FOUND.format(name=player_name)
 
-        updated = await self.db.set_player_faith(group_id, player.player_id, faith_name)
-        if not updated:
+                updated = await self.db.set_player_faith(group_id, player.player_id, faith_name)
+                if not updated:
+                    raise RuntimeError('命途写入失败')
+                # 命途换了之后，原具体信仰可能已不属于新命途，对账清掉；
+                # 对账失败必须整笔回滚，避免「命途新、具体信仰旧」的矛盾档案。
+                await self._reconcile_specific_faith(group_id, player.player_id, faith_name)
+        except RuntimeError:
+            logger.exception(f'[Faith] 立誓写入失败: {player_name}')
             return False, "设置失败，请重试。"
-        # 命途换了之后，原具体信仰可能已不属于新命途，对账清掉
-        await self._reconcile_specific_faith(group_id, player.player_id, faith_name)
 
         # 榜单会显示信仰，改了必须失效缓存
         self.invalidate_leaderboard_cache(group_id)
@@ -347,7 +354,9 @@ class LadderService:
             return
         if path and FAITH_TO_PATH.get(player.specific_faith) == path:
             return
-        await self.db.set_player_specific_faith(group_id, player_id, None)
+        updated = await self.db.set_player_specific_faith(group_id, player_id, None)
+        if updated is None:
+            raise RuntimeError('具体信仰对账失败')
         logger.info(
             f"[Faith] 具体信仰与命途不一致，已清除: {player.player_name} "
             f"specific={player.specific_faith} path={path}"
@@ -387,11 +396,19 @@ class LadderService:
         if new_faith and not Player.validate_faith(new_faith):
             return False, f"无效命途: {new_faith}。可选: {'/'.join(VALID_PATHS)}"
 
-        # Set oathbreaker + optional faith change
-        await self.db.set_oathbreaker(group_id, player.player_id, new_faith)
-        # 弃誓未指定新命途时命途会被清空，此时具体信仰也必须一起清，
-        # 否则玩家档案会显示成「信仰：None | 繁荣」
-        await self._reconcile_specific_faith(group_id, player.player_id, new_faith)
+        # Set oathbreaker + optional faith change（与具体信仰对账同一事务：
+        # 任一步失败都整体回滚，不能出现「已弃誓但具体信仰还在」的半成品）
+        try:
+            async with self.db.transaction():
+                updated = await self.db.set_oathbreaker(group_id, player.player_id, new_faith)
+                if not updated:
+                    raise RuntimeError('弃誓写入失败')
+                # 弃誓未指定新命途时命途会被清空，此时具体信仰也必须一起清，
+                # 否则玩家档案会显示成「信仰：None | 繁荣」
+                await self._reconcile_specific_faith(group_id, player.player_id, new_faith)
+        except RuntimeError:
+            logger.exception(f'[Faith] 弃誓写入失败: {player_name}')
+            return False, "弃誓失败，请重试。"
 
         # 榜单会显示"弃誓者"标记 → 失效缓存
         self.invalidate_leaderboard_cache(group_id)
@@ -403,6 +420,32 @@ class LadderService:
             result_parts.append(f"\n{player_name} 已被标记为弃誓者。")
 
         return True, "\n".join(result_parts)
+
+    async def reset_scores(
+        self, group_id: str, player_name: str, operator_id: str,
+    ) -> tuple[bool, str]:
+        """把玩家双积分重置为初始值。
+
+        读当前分与写回在同一事务里完成；否则并发录入/祷词会在两者之间加分，
+        重置写入的相对增量会把最终分带偏（不再是初始值）。
+        """
+        async with self.db.transaction():
+            player = await self.db.get_player_by_name(group_id, player_name)
+            if not player:
+                return False, f"在本宇宙未寻找到（{player_name}）"
+            updated = await self.db.update_scores(
+                group_id, player.player_id,
+                constants.INIT_LADDER_SCORE - player.ladder_score,
+                constants.INIT_PILGRIMAGE_SCORE - player.pilgrimage_score,
+                operator_id, "管理员重置", commit=False,
+            )
+            if not updated:
+                return False, f"重置 {player_name} 失败：该玩家已不在本宇宙。"
+        self.invalidate_leaderboard_cache(group_id)
+        return True, (
+            f"已重置玩家 {player_name} 的积分"
+            f"（天梯: {constants.INIT_LADDER_SCORE}, 觐见: {constants.INIT_PILGRIMAGE_SCORE}）。"
+        )
 
     async def register_player(
         self,
@@ -431,7 +474,7 @@ class LadderService:
             return False, f"无效命途: {faith_name}。可选: {'/'.join(VALID_PATHS)}"
 
         qq_id = str(qq_id) if qq_id else None
-        if qq_id and not (qq_id.isascii() and qq_id.isdigit()):
+        if qq_id and not is_canonical_qq(qq_id):
             return False, "无效 QQ 号。"
         try:
             async with self.db.transaction():
@@ -916,11 +959,13 @@ class LadderService:
 
         block_actions：None = 保持原有阻断项不变；字符串 = 覆盖（空串清除）。
         """
-        player = await self.db.get_player_by_name(group_id, player_name)
-        if not player:
-            return False, PLAYER_NOT_FOUND.format(name=player_name)
-        await self.db.add_status(group_id, player.player_id, status_name, days, block_actions)
-        await self.db.commit()
+        # 读玩家与写状态同一事务：删号/换绑与指令交叉时不能写出无主状态行。
+        async with self.db.transaction():
+            player = await self.db.get_player_by_name(group_id, player_name)
+            if not player:
+                return False, PLAYER_NOT_FOUND.format(name=player_name)
+            await self.db.add_status(group_id, player.player_id, status_name, days, block_actions)
+            await self.db.commit()
         tail = ""
         if block_actions is not None:
             from astrbot_plugin_faith_ladder.commands.gate import format_block_actions

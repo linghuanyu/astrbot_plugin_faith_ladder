@@ -16,7 +16,9 @@ from typing import List, Optional, Tuple
 from datetime import datetime, timedelta, timezone
 
 from astrbot_plugin_faith_ladder import constants
-from astrbot_plugin_faith_ladder.player_ids import MIGRATION_IDENTITY, id_in_use, migrate_ids, move_player
+from astrbot_plugin_faith_ladder.player_ids import (
+    MIGRATION_IDENTITY, id_in_use, is_canonical_qq, migrate_ids, move_player,
+)
 from astrbot_plugin_faith_ladder.item_utils import (
     grade_to_storage,
     grade_from_storage,
@@ -134,6 +136,25 @@ class DatabaseManager:
             if not self._blocked_groups:
                 await self._db.execute('CREATE UNIQUE INDEX IF NOT EXISTS uq_players_name '
                                        'ON players(group_id, player_name)')
+            # 历史脏 qq_id（'all'/'None'/带空格/前导零）按未绑定处理：
+            # 直接迁移会让真实发送者永远查不到自己，也无法重新注册同名记录。
+            async with self._db.execute(
+                "SELECT group_id, player_id, qq_id FROM players "
+                "WHERE qq_id IS NOT NULL AND qq_id <> ''"
+            ) as cur:
+                qq_rows = await cur.fetchall()
+            for group_id, player_id, qq_value in qq_rows:
+                if is_canonical_qq(qq_value):
+                    continue
+                logger.warning(
+                    f'[Migration] 群 {group_id} 玩家 {player_id} 的 qq_id 非规范 '
+                    f'({qq_value!r})，已按未绑定处理，请让本人重新绑定'
+                )
+                await self._db.execute(
+                    'UPDATE players SET qq_id=NULL, updated_at=CURRENT_TIMESTAMP '
+                    'WHERE group_id=? AND player_id=?',
+                    (group_id, player_id),
+                )
             already_migrated = await self._migration_done(MIGRATION_IDENTITY)
             # 列可能还不存在（首次升级）；回填必须放在 ensure 之后，且每次启动都做：
             # 降级回旧版本运行期间写入的 pending 行没有 gift_id，不补的话
@@ -1096,7 +1117,7 @@ class DatabaseManager:
             if not player:
                 return False, "该玩家不在本宇宙，未做任何修改。", None
             old = player.qq_id
-            if self.identity_blocked(group_id) or not new_qq.isascii() or not new_qq.isdigit():
+            if self.identity_blocked(group_id) or not is_canonical_qq(new_qq):
                 return False, "群内身份冲突或无效 QQ，未做任何修改。", old
             conflict = await self.get_player_by_qq(group_id, new_qq)
             if conflict and conflict.player_id != player_id:
@@ -1264,9 +1285,13 @@ class DatabaseManager:
 
     async def set_player_class(
         self, group_id: str, player_id: str,
-        class_name: str, faith_name: str, commit: bool = True,
+        class_name: str, faith_name: Optional[str] = None, commit: bool = True,
     ) -> Optional[Player]:
-        """Set a player's class and faith. Returns updated player or None if not found."""
+        """设置玩家职业，faith_name 为 None 时只改职业、不动命途。
+
+        旧实现把调用方读到的 faith 一起写回，与并发的立誓/弃誓叠加时会用旧值
+        覆盖新命途（lost update）。注册/祷词补全仍显式传命途。
+        """
         # Check player exists
         async with self._db.execute(
             "SELECT player_id FROM players WHERE player_id = ? AND group_id = ?",
@@ -1275,10 +1300,18 @@ class DatabaseManager:
             if not await cursor.fetchone():
                 return None
 
-        await self._db.execute(
-            "UPDATE players SET class = ?, faith = ?, updated_at = CURRENT_TIMESTAMP WHERE player_id = ? AND group_id = ?",
-            (class_name, faith_name, player_id, group_id)
-        )
+        if faith_name is None:
+            await self._db.execute(
+                "UPDATE players SET class = ?, updated_at = CURRENT_TIMESTAMP "
+                "WHERE player_id = ? AND group_id = ?",
+                (class_name, player_id, group_id)
+            )
+        else:
+            await self._db.execute(
+                "UPDATE players SET class = ?, faith = ?, updated_at = CURRENT_TIMESTAMP "
+                "WHERE player_id = ? AND group_id = ?",
+                (class_name, faith_name, player_id, group_id)
+            )
         if commit:
             await self.commit()
         return await self.get_player(group_id, player_id)
@@ -2041,9 +2074,11 @@ class DatabaseManager:
             savepoint = f"ladder_{depth}"
             # 兼容已有未提交的低层写入，失败时只撤销本次操作。
             nested = depth > 0 or self._db.in_transaction
+            savepoint_created = False
             self._tx_depth += 1
             try:
                 await self._db.execute(f"SAVEPOINT {savepoint}" if nested else "BEGIN IMMEDIATE")
+                savepoint_created = True
                 yield
                 if nested:
                     await self._db.execute(f"RELEASE {savepoint}")
@@ -2051,12 +2086,18 @@ class DatabaseManager:
                     await self._db.commit()
             except BaseException:
                 if nested:
-                    try:
-                        await self._db.execute(f"ROLLBACK TO {savepoint}")
-                        await self._db.execute(f"RELEASE {savepoint}")
-                    except aiosqlite.OperationalError:
-                        # RELEASE 后提交失败，保存点已消失，必须回滚整笔事务。
-                        await self._db.rollback()
+                    if savepoint_created:
+                        try:
+                            await self._db.execute(f"ROLLBACK TO {savepoint}")
+                            await self._db.execute(f"RELEASE {savepoint}")
+                        except aiosqlite.OperationalError:
+                            # RELEASE 后提交失败，保存点已消失，必须回滚整笔事务。
+                            await self._db.rollback()
+                        except Exception as cleanup_err:
+                            # 清理失败不能替换调用方的原始异常；尽量留痕即可。
+                            logger.warning(f'[DB] 保存点清理失败 {savepoint}: {cleanup_err}')
+                    # 保存点没建成时事务状态未变：不要回滚外层，避免把别人的
+                    # 半成品事务一起撤销。
                 else:
                     await self._db.rollback()
                 raise
@@ -2145,13 +2186,22 @@ class DatabaseManager:
             result = []
             import json
             for row in rows:
+                # 单行坏 JSON 只跳过这一条，不能让所有群的过期赠送都清理不了。
+                try:
+                    items = json.loads(row[5])
+                except (TypeError, ValueError) as e:
+                    logger.error(
+                        f"[Gift] 待处理赠送数据损坏，已跳过 "
+                        f"group={row[0]} receiver={row[1]}: {e}"
+                    )
+                    continue
                 result.append({
                     "group_id": row[0],
                     "receiver_id": row[1],
                     "sender_id": row[2],
                     "sender_name": row[3],
                     "receiver_name": row[4],
-                    "items": json.loads(row[5]),
+                    "items": items,
                     "gift_id": row[6],
                 })
             return result
@@ -2788,19 +2838,30 @@ class DatabaseManager:
 
     # ── 玩家侧写入 ──
 
+    async def _wish_player_exists(self, group_id: str, player_id: str) -> bool:
+        """写入队伍前确认玩家仍在本群：删号/换绑与命令交叉时不留幽灵成员。"""
+        async with self._db.execute(
+            "SELECT 1 FROM players WHERE group_id = ? AND player_id = ? LIMIT 1",
+            (group_id, player_id),
+        ) as cursor:
+            return await cursor.fetchone() is not None
+
     async def create_wish_team(
         self, group_id: str, base_name: str, capacity: int, leader_id: str,
         leader_name: str, slot_date: str, create_date: str, recruiting_limit: int,
     ) -> Tuple[Optional[int], str]:
         """发起一支招募中的队伍并让发起者自动入座。返回 (team_id, 结果码)。
 
-        结果码：`ok` / `already_in_team` / `too_many_teams` / `name_taken`。
+        结果码：`ok` / `already_in_team` / `too_many_teams` / `name_taken` /
+        `player_gone`（玩家在解析后被删号或换绑）。
 
         **这里没有任何「按次数」的配额**：v3.9.2 起上限只由成功发车产生（名额由
         `slot_usage` 数已发车的队伍），所以发起本身不限次、被拒也不留痕。
         仅剩的两个前置检查（已有队伍、本群招募位已满）都是只读的，不会留下副作用。
         """
         async with self.transaction():
+            if not await self._wish_player_exists(group_id, leader_id):
+                return None, "player_gone"
             if await self._wish_active_team_for_player(group_id, leader_id):
                 return None, "already_in_team"
 
@@ -2838,12 +2899,15 @@ class DatabaseManager:
           `already_member`    已经是成员（重复点「祈愿加入」不该报错）
           `not_found` / `window_closed` / `voided` / `disbanded` / `full` /
           `name_conflict` / `already_in_slot` / `already_in_other_team` /
-          `no_slot`（名额已用尽）/ `closed_day`（该日期不安排试炼）
+          `no_slot`（名额已用尽）/ `closed_day`（该日期不安排试炼）/
+          `player_gone`（玩家在解析后被删号或换绑）
         """
         async with self.transaction():
             team = await self._wish_team_row(team_id)
             if team is None or team["group_id"] != group_id:
                 return "not_found", None
+            if not await self._wish_player_exists(group_id, player_id):
+                return "player_gone", None
 
             status = team["status"]
             if status == WISH_DEPARTED:
@@ -2953,12 +3017,14 @@ class DatabaseManager:
         状态名与到期时间。以名单为准：即使 out 身上已经没有那条状态（比如被
         「移除状态」清过），照样换人。
         结果码：`ok` / `not_found` / `same_player` / `not_member` / `already_member` /
-        `in_has_team` / `in_in_slot` / `in_name_conflict`。
+        `in_has_team` / `in_in_slot` / `in_name_conflict` / `player_gone`。
         """
         async with self.transaction():
             team = await self._wish_team_row(team_id)
             if team is None or team["group_id"] != group_id:
                 return "not_found", None
+            if not await self._wish_player_exists(group_id, in_player_id):
+                return "player_gone", None
             if out_player_id == in_player_id:
                 return "same_player", None
             if not await self._wish_is_member(team_id, out_player_id):
@@ -3108,21 +3174,26 @@ class DatabaseManager:
         await self.commit()
         return cursor.rowcount == 1
 
-    async def disband_stale_wish_teams(self, cutoff: str) -> List[dict]:
+    async def disband_stale_wish_teams(
+        self, cutoff: str, exclude_groups=None,
+    ) -> List[dict]:
         """解散超时未发车的队伍，返回被解散的队伍与成员（供播报）。
 
         按 created_at 扫库而不是内存计时：插件离线期间到期的队伍，下次启动的第一次
-        tick 就会清掉，不会永久卡在招募中。
+        tick 就会清掉，不会永久卡在招募中。exclude_groups 用于跳过身份冲突群。
         """
+        excluded = {str(g) for g in (exclude_groups or ())}
         async with self.transaction():
             async with self._db.execute(
-                "SELECT id FROM wish_teams WHERE status = ? AND created_at <= ? ORDER BY id",
+                "SELECT id, group_id FROM wish_teams WHERE status = ? AND created_at <= ? ORDER BY id",
                 (WISH_RECRUITING, cutoff),
             ) as cursor:
-                ids = [r[0] for r in await cursor.fetchall()]
+                ids = await cursor.fetchall()
 
             affected = []
-            for team_id in ids:
+            for team_id, group_id in ids:
+                if str(group_id) in excluded:
+                    continue
                 if not await self._wish_mark(team_id, WISH_DISBANDED, WISH_RECRUITING):
                     continue  # 已被别处解散
                 team = await self._wish_team_with_members(team_id)

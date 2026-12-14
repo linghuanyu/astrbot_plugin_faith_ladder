@@ -5,6 +5,7 @@ Tests for abandon_oath (弃誓) and set_faith (立誓) functionality.
 import pytest
 import tempfile
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 from astrbot_plugin_faith_ladder.db_manager import DatabaseManager
 from astrbot_plugin_faith_ladder.ladder_service import LadderService
@@ -87,6 +88,23 @@ class TestAbandonOath:
         assert success is False
         assert "无效命途" in msg
 
+    @pytest.mark.asyncio
+    async def test_abandon_oath_rolls_back_when_reconcile_fails(self, service, monkeypatch):
+        """具体信仰对账失败时，弃誓与命途清空必须一起回滚。"""
+        await service.db.upsert_player("g1", "u1", "Alice")
+        await service.db.set_player_class("g1", "u1", "法师", "虚无")
+        await service.db.set_player_specific_faith("g1", "u1", "诞育")
+        monkeypatch.setattr(
+            service.db, "set_player_specific_faith", AsyncMock(return_value=None)
+        )
+        success, msg = await service.abandon_oath("g1", "Alice", None, self.CONFIG)
+        assert success is False
+        assert "失败" in msg
+        player = await service.db.get_player("g1", "u1")
+        assert player.oathbreaker is False
+        assert player.faith == "生命"
+        assert player.specific_faith == "诞育"
+
 
 class TestSetFaith:
     """Tests for set_faith()."""
@@ -135,6 +153,22 @@ class TestSetFaith:
         success, msg = await service.set_faith("g1", "Alice", "无效")
         assert success is False
         assert "无效命途" in msg
+
+    @pytest.mark.asyncio
+    async def test_set_faith_rolls_back_when_reconcile_fails(self, service, monkeypatch):
+        """具体信仰对账失败时，命途写入必须一起回滚。"""
+        await service.db.upsert_player("g1", "u1", "Alice")
+        await service.db.set_player_class("g1", "u1", "法师", "虚无")
+        await service.db.set_player_specific_faith("g1", "u1", "诞育")
+        monkeypatch.setattr(
+            service.db, "set_player_specific_faith", AsyncMock(return_value=None)
+        )
+        success, msg = await service.set_faith("g1", "Alice", "文明")
+        assert success is False
+        assert "失败" in msg
+        player = await service.db.get_player("g1", "u1")
+        assert player.faith == "生命"
+        assert player.specific_faith == "诞育"
 
 
 class TestClearOathbreaker:

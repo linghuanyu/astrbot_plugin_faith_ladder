@@ -125,3 +125,26 @@ class TestRegisterPlayerAtomicity:
         assert player.ladder_score == 1200
         assert player.pilgrimage_score == 60
         assert player.qq_id == "333"
+
+
+@pytest.mark.asyncio
+async def test_savepoint_create_failure_does_not_rollback_outer(db_manager, monkeypatch):
+    """SAVEPOINT 本身失败时事务状态未变，不能连带回滚外层事务。"""
+    import aiosqlite
+
+    db = db_manager
+    real_execute = db._db.execute
+
+    def fake_execute(sql, *args, **kwargs):
+        if str(sql).startswith("SAVEPOINT ladder_"):
+            raise aiosqlite.OperationalError("savepoint failed")
+        return real_execute(sql, *args, **kwargs)
+
+    monkeypatch.setattr(db._db, "execute", fake_execute)
+    async with db.transaction():
+        await db.upsert_player("g1", "outer", "Outer", commit=False)
+        with pytest.raises(aiosqlite.OperationalError):
+            async with db.transaction():
+                await db.upsert_player("g1", "inner", "Inner", commit=False)
+    assert await db.get_player("g1", "outer")
+    assert not await db.get_player("g1", "inner")

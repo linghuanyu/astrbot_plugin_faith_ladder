@@ -2,6 +2,16 @@
 import secrets
 
 
+def is_canonical_qq(value) -> bool:
+    """QQ 号规范：ASCII 数字且无前导零。
+
+    历史库/手工换绑可能写入 'all'、'None'、' 123'、'00123' 之类的值；
+    迁移时按未绑定处理（qq_id 置空），否则真实发送者永远查不到自己。
+    """
+    qq = str(value or '')
+    return bool(qq) and qq.isascii() and qq.isdigit() and not qq.startswith('0')
+
+
 MIGRATION_IDENTITY = 'qq_player_ids_and_gift_ids_v415'
 PLAYER_REFS = (
     ('players', 'player_id'), ('score_history', 'player_id'),

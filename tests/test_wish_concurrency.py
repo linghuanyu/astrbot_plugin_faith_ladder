@@ -29,11 +29,16 @@ SLOT = "2026-09-28"
 CREATE_DAY = "2026-09-25"
 NAME = "09月28日祈愿试炼"
 
+# 祈愿写入口会校验玩家行存在；DB 级测试直接构造队伍，需要先铺好这些玩家。
+ROSTER = ("甲", "乙", "丙", "丁", "戊", "己")
+
 
 @pytest_asyncio.fixture
 async def db(temp_data_dir):
     dbm = DatabaseManager(temp_data_dir)
     await dbm.initialize()
+    for name in ROSTER:
+        await dbm.upsert_player(GROUP, f"name:{name}", name)
     yield dbm
     await dbm.close()
 

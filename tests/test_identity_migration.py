@@ -132,3 +132,26 @@ async def test_duplicate_group_isolated_and_retry(db_manager):
     # 人工修复后真正执行 ID 迁移的这一轮必须再取一份迁移前备份
     assert len(list(db.data_dir.glob('pre-4.1.5-*.db'))) == 2
     await assert_associations(db, '101', '102')
+
+
+async def test_dirty_qq_is_treated_as_unbound(db_manager):
+    """历史/手工写入的非法 qq_id 不能拿来迁移，否则真实发送者永远查不到自己。"""
+    from astrbot_plugin_faith_ladder.ladder_service import LadderService
+
+    db = db_manager
+    await db.upsert_player('100', 'name:Bad', 'Bad')
+    await db.upsert_player('100', 'name:Zero', 'Zero')
+    await db._db.execute("UPDATE players SET qq_id='all' WHERE player_id='name:Bad'")
+    await db._db.execute("UPDATE players SET qq_id='00123' WHERE player_id='name:Zero'")
+    await db.commit()
+    await db.close()
+    await db.initialize()
+
+    assert (await db.get_player('100', 'name:Bad')).qq_id is None
+    assert (await db.get_player('100', 'name:Zero')).qq_id is None
+    assert await db.get_player_by_qq('100', 'all') is None
+    assert not (await db.rebind_player_qq('100', 'name:Bad', '00123'))[0]
+    ok, _ = await LadderService(db).register_player(
+        '100', 'New', '生命', '战士', 1000, 100, 'op', qq_id='00123',
+    )
+    assert ok is False

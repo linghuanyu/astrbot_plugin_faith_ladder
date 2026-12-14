@@ -545,47 +545,17 @@ class PlayerCommandsMixin:
             return
 
         at_user_id = await self._get_at_user_id(event)
-        args = self._get_args(event, "绑定QQ")
-        if not args:
-            # 与其它指令一致地支持别名调用（此前用 bindqq 会让参数整个丢掉）
-            args = self._get_args(event, "bindqq") or self._get_args(event, "绑定qq")
-
-        # 解析目标 QQ 和目标玩家
-        target_qq = None
-        player = None
-
-        # 提取参数中的第一个词作为候选玩家名（用于 @ 解析失败时回退）
-        cleaned = CQ_CODE_RE.sub('', args).strip() if args else ""
-        parts = cleaned.split()
-        player_name_arg = parts[0] if parts else None
-
-        if at_user_id:
-            target_qq = str(at_user_id)
-            player, err = await self._resolve_player_by_at(group_id, at_user_id, event)
-            if err:
-                yield event.plain_result(err)
-                return
-        if not player and player_name_arg:
-            # @ 解析不出 → 尝试参数里的玩家名
-            player = await self.db_manager.get_player_by_name(group_id, player_name_arg)
-            if not player:
-                yield event.plain_result(PLAYER_NOT_FOUND.format(name=player_name_arg))
-                return
-            if not target_qq:
-                # 没 @ 走的是玩家名路径 → 反查其 QQ
-                member = await self._find_member_by_name(event, player.player_name)
-                if not member:
-                    yield event.plain_result(
-                        f"无法在群成员中找到 {player.player_name}，请改用「绑定QQ @用户」格式。"
-                    )
-                    return
-                target_qq = str(member.get("user_id"))
-
-        if not player or not target_qq:
+        if not at_user_id:
             yield event.plain_result(
                 "用法：绑定QQ @用户\n"
-                "   或：绑定QQ <玩家名>"
+                "请 @ 要绑定 QQ 的群成员（不再支持按玩家名反查，避免名片冒充）。"
             )
+            return
+
+        target_qq = str(at_user_id)
+        player, err = await self._resolve_player_by_at(group_id, at_user_id, event)
+        if err:
+            yield event.plain_result(err)
             return
 
         # 检查 QQ 唯一约束
@@ -604,9 +574,11 @@ class PlayerCommandsMixin:
         if player.qq_id:
             yield event.plain_result("该玩家已有 QQ 绑定，请使用「换绑QQ」。")
             return
-        ok = await self.db_manager.set_player_qq(group_id, player.player_id, target_qq)
+        ok, message, _old = await self.db_manager.rebind_player_qq(
+            group_id, player.player_id, target_qq,
+        )
         if not ok:
-            yield event.plain_result("绑定失败：QQ 已被其他玩家绑定。")
+            yield event.plain_result(f"绑定失败：{message}")
             return
 
         self.ladder_service.invalidate_leaderboard_cache(group_id)
@@ -679,9 +651,13 @@ class PlayerCommandsMixin:
 
         self.ladder_service.invalidate_leaderboard_cache(group_id)
         if old_qq:
-            yield event.plain_result(
-                f"已换绑：玩家 {player.player_name} 的 QQ {old_qq} → {new_qq}"
-            )
+            lines = [f"已换绑：玩家 {player.player_name} 的 QQ {old_qq} → {new_qq}"]
+            if await self.db_manager.is_whitelisted(old_qq):
+                lines.append(
+                    f"注意：全局诸神白名单仍绑在旧 QQ {old_qq}，不会随换绑迁移；"
+                    "如需新 QQ 继承权限，请让管理员重新添加。"
+                )
+            yield event.plain_result("\n".join(lines))
         else:
             yield event.plain_result(
                 f"已绑定：玩家 {player.player_name} 首次绑定 QQ {new_qq}"

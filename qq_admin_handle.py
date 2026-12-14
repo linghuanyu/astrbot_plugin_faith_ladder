@@ -145,7 +145,8 @@ class QQAdminHandler:
         check_perm_fn,  # async (user_id: str) -> bool
         check_admin_fn,  # (event) -> bool
         get_faith_fn=None,  # async (user_id: str) -> str|None
-        gate_fn=None,  # async (event, action: str) -> (blocked: bool, message: str|None)
+        gate_fn=None,
+        drop_member_fn=None,  # async (group_id: str, qq: str) -> None
     ):
         """注入权限/信仰/管理员判定回调，使群管逻辑不直接依赖插件实例，便于单独复用与测试。"""
         self._check_perm = check_perm_fn
@@ -156,6 +157,7 @@ class QQAdminHandler:
             get_faith_fn = _no_faith
         self._get_faith = get_faith_fn
         self._gate_fn = gate_fn
+        self._drop_member = drop_member_fn
 
     async def _preflight(self, event) -> Tuple[bool, Optional[str]]:
         """入口闸门：群访问控制与功能开关。未注入回调时不拦截（保持可独立测试）。"""
@@ -426,6 +428,7 @@ class QQAdminHandler:
 
         errors = []
         success_targets = []
+        success_uids = []
         for uid in targets:
             info = await self._get_member_info(event, uid)
             nickname = info.get("card") or info.get("nickname") or str(uid)
@@ -446,8 +449,18 @@ class QQAdminHandler:
                     reject_add_request=False,
                 )
                 success_targets.append(nickname)
+                success_uids.append(str(uid))
             except Exception as e:
                 errors.append(f"踢出失败：{e}")
+
+        # 被踢的人不再占着祈愿队伍：队长交接/空队解散，失败不影响踢人回执
+        if success_uids and self._drop_member is not None:
+            group_id = str(event.get_group_id())
+            for qq in success_uids:
+                try:
+                    await self._drop_member(group_id, qq)
+                except Exception as e:
+                    logger.error(f"[Wish] 踢出后清理祈愿队伍失败 {qq}: {e}")
 
         # 同上：部分成功时成功项也要报出来
         if errors:

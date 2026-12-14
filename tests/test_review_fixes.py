@@ -981,8 +981,27 @@ class _AdminHost(_ConfigMixin, _GateMixin):
             return text
 
     class _Service:
+        def __init__(self, db):
+            self.db = db
+
         def invalidate_leaderboard_cache(self, group_id):
             pass
+
+        async def reset_scores(self, group_id, player_name, operator_id):
+            from astrbot_plugin_faith_ladder import constants
+
+            player = await self.db.get_player_by_name(group_id, player_name)
+            if not player:
+                return False, f"在本宇宙未寻找到（{player_name}）"
+            updated = await self.db.update_scores(
+                group_id, player.player_id,
+                constants.INIT_LADDER_SCORE - player.ladder_score,
+                constants.INIT_PILGRIMAGE_SCORE - player.pilgrimage_score,
+                operator_id, "管理员重置",
+            )
+            if not updated:
+                return False, f"重置 {player_name} 失败：该玩家已不在本宇宙。"
+            return True, f"已重置玩家 {player_name} 的积分"
 
     class _DB:
         def __init__(self, player, update_result, clear_result):
@@ -1003,7 +1022,7 @@ class _AdminHost(_ConfigMixin, _GateMixin):
 
     def __init__(self, player, update_result=None, clear_result=None):
         self.db_manager = self._DB(player, update_result, clear_result)
-        self.ladder_service = self._Service()
+        self.ladder_service = self._Service(self.db_manager)
         self.config = {}
 
     def _get_group_id(self, event):
