@@ -129,4 +129,6 @@ async def test_duplicate_group_isolated_and_retry(db_manager):
         conn.commit()
     await db.initialize()
     assert not db.identity_blocked('100')
+    # 人工修复后真正执行 ID 迁移的这一轮必须再取一份迁移前备份
+    assert len(list(db.data_dir.glob('pre-4.1.5-*.db'))) == 2
     await assert_associations(db, '101', '102')

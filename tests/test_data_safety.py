@@ -161,6 +161,54 @@ async def test_settlement_failure_retry(db_manager, failure, monkeypatch):
     assert (await db.get_player('100', '101')).faith_points == 90
 
 
+async def test_blocked_group_timeout_refunds(db_manager):
+    """身份隔离群只冻结主动结算，超时退款必须放行，否则道具永久冻结。"""
+    db = db_manager
+    gifts, gid = await seed_gift(db)
+    db._blocked_groups.add('100')
+    # 未过期：主动结算被隔离拦截，pending 保留
+    assert (await gifts.settle('100', '102', gid, 'accept'))[0] == 'stale'
+    assert await db.get_pending_gift('100', '102')
+    # 过期后：超时退款不走身份解析，必须放行
+    await db._db.execute(
+        "UPDATE pending_gifts SET created_at='2020-01-01 00:00:00' "
+        "WHERE group_id='100' AND receiver_id='102'"
+    )
+    await db.commit()
+    assert await LadderService(db).cleanup_expired_gifts(0) == 1
+    assert not await db.get_pending_gift('100', '102')
+    assert (await db.get_player_items('100', '101'))[0]['quantity'] == 2
+    assert (await db.get_player('100', '101')).faith_points == 90
+
+
+async def test_null_gift_id_settles_without_restart(db_manager):
+    """旧版本/降级期间写入的 NULL gift_id 在当前进程内也要能结算。"""
+    db = db_manager
+    gifts, _ = await seed_gift(db)
+    await db._db.execute(
+        "UPDATE pending_gifts SET gift_id=NULL WHERE group_id='100' AND receiver_id='102'"
+    )
+    await db.commit()
+    assert (await db.get_pending_gift('100', '102'))['gift_id'] is None
+    assert (await gifts.settle('100', '102', None, 'accept'))[0] == 'accept'
+    assert not await db.get_pending_gift('100', '102')
+    assert (await db.get_player_items('100', '102'))[0]['quantity'] == 1
+
+
+async def test_null_gift_id_backfilled_on_restart(db_manager):
+    db = db_manager
+    await seed_gift(db)
+    await db._db.execute(
+        "UPDATE pending_gifts SET gift_id=NULL WHERE group_id='100' AND receiver_id='102'"
+    )
+    await db.commit()
+    await db.close()
+    await db.initialize()
+    gift = await db.get_pending_gift('100', '102')
+    assert gift['gift_id']
+    assert (await LadderService(db).gifts.settle('100', '102', gift['gift_id'], 'reject'))[0] == 'reject'
+
+
 async def test_delete_leader_then_group(db_manager):
     db = db_manager
     await register(db, 'A', '101')

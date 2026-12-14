@@ -166,12 +166,17 @@ class GiftService:
             raise ValueError(action)
         async with self.db.transaction():
             gift = await self.db.get_pending_gift(group_id, receiver_id)
-            if not gift or gift['gift_id'] != gift_id or self.db.identity_blocked(group_id):
+            if not gift or gift['gift_id'] != gift_id:
                 return 'stale', '没有待处理的赠送（或赠送已被处理）。'
             if self._expired(gift, max_age_seconds):
                 action = 'timeout'
             elif action == 'timeout':
                 return 'active', ''
+            # 身份冲突群只冻结主动接受/拒绝。超时退款只用 sender_id/名字写库存，
+            # 不依赖身份解析；若一并拦下，隔离群的 pending 会永久冻结、道具和
+            # 手续费都退不回去（命令和删号在该群也都被禁用）。
+            if action != 'timeout' and self.db.identity_blocked(group_id):
+                return 'stale', '没有待处理的赠送（或赠送已被处理）。'
             items = gift['items']
             name, grade, qty = items['item_name'], items.get('grade'), items['quantity']
             display = format_item_display(name, grade, qty)
@@ -232,6 +237,13 @@ class GiftService:
                     max_age_seconds=max_age_seconds,
                 )
                 if code != 'timeout':
+                    # 身份冲突群的主动结算会被冻结，但超时退款必须放行；这里只在
+                    # 退款也被挡下时留痕，避免清理任务无声地每 60 秒空转。
+                    if code == 'stale' and self.db.identity_blocked(gift['group_id']):
+                        logger.warning(
+                            f"[GiftCleanup] 群 {gift['group_id']} 身份数据冲突，"
+                            f"赠送 {gift['sender_name']} -> {gift['receiver_name']} 暂缓退款"
+                        )
                     continue
                 if on_refunded:
                     try:

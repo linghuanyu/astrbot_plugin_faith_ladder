@@ -112,6 +112,7 @@ class DatabaseManager:
                     await self.backup_to(self.data_dir / f'pre-4.1.5-{stamp}.db')
             await self._create_tables()
             await self._migrate_identity()
+            self._prune_upgrade_backups()
             self._initialized = True
         except BaseException:
             await self.close()
@@ -133,17 +134,38 @@ class DatabaseManager:
             if not self._blocked_groups:
                 await self._db.execute('CREATE UNIQUE INDEX IF NOT EXISTS uq_players_name '
                                        'ON players(group_id, player_name)')
-            if not await self._migration_done(MIGRATION_IDENTITY):
-                await self._ensure_column('pending_gifts', 'gift_id', 'TEXT')
-                await self._db.execute('UPDATE pending_gifts SET gift_id=lower(hex(randomblob(16))) '
-                                       'WHERE gift_id IS NULL')
+            already_migrated = await self._migration_done(MIGRATION_IDENTITY)
+            # 列可能还不存在（首次升级）；回填必须放在 ensure 之后，且每次启动都做：
+            # 降级回旧版本运行期间写入的 pending 行没有 gift_id，不补的话
+            # delete_pending_gift 的条件永远匹配不上，该接收方的赠送会被永久卡死。
+            await self._ensure_column('pending_gifts', 'gift_id', 'TEXT')
+            await self._db.execute('UPDATE pending_gifts SET gift_id=lower(hex(randomblob(16))) '
+                                   'WHERE gift_id IS NULL')
+            if not already_migrated:
                 await self._db.execute('CREATE UNIQUE INDEX IF NOT EXISTS uq_gift_id ON pending_gifts(gift_id)')
                 await self._db.execute('INSERT INTO schema_migrations(name) VALUES (?)', (MIGRATION_IDENTITY,))
-            # 记账只管一次性升级。被隔离的群人工处理后，重启仍需迁移未对齐的 ID。
+            # 记账只管一次性升级。被隔离的群人工处理后，重启仍需迁移未对齐的 ID；
+            # 真正会改主键的这一轮要再取一份迁移前备份（首次升级已由 initialize 取过）。
+            if already_migrated and await self._has_pending_id_moves():
+                stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
+                await self.backup_to(self.data_dir / f'pre-4.1.5-{stamp}.db')
             await migrate_ids(self._db, self._blocked_groups)
             if self._blocked_groups:
                 logger.error(f'[Migration] 群 {sorted(self._blocked_groups)} 存在重名、重复绑定或 ID 冲突，'
                              '已暂停这些群的指令。请备份后人工修复并重启。')
+
+    async def _has_pending_id_moves(self) -> bool:
+        """是否存在「非隔离群」里待迁移的玩家编号（qq_id 非空且与主键不一致）。"""
+        query = ("SELECT 1 FROM players WHERE qq_id IS NOT NULL AND qq_id <> '' "
+                 "AND player_id <> qq_id")
+        params: tuple = ()
+        if self._blocked_groups:
+            placeholders = ','.join('?' * len(self._blocked_groups))
+            query += f' AND group_id NOT IN ({placeholders})'
+            params = tuple(sorted(self._blocked_groups))
+        query += ' LIMIT 1'
+        async with self._db.execute(query, params) as cur:
+            return await cur.fetchone() is not None
 
     async def _create_tables(self):
         """Create all required database tables and indexes."""
@@ -1549,6 +1571,15 @@ class DatabaseManager:
         finally:
             src.close()
 
+    def _prune_upgrade_backups(self, keep: int = 2) -> None:
+        """只保留最近 keep 份升级前备份，避免反复重启/修复时无限堆积。"""
+        backups = sorted(self.data_dir.glob('pre-4.1.5-*.db'), key=lambda p: p.name)
+        for path in backups[:-keep]:
+            try:
+                path.unlink()
+            except OSError as e:
+                logger.warning(f'[Backup] 清理旧备份失败 {path}: {e}')
+
     # === 道具（储物空间） ===
 
     async def add_item(self, group_id: str, player_id: str, item_name: str, quantity: int = 1, grade: str = None) -> None:
@@ -2092,8 +2123,10 @@ class DatabaseManager:
             }
 
     async def delete_pending_gift(self, group_id: str, receiver_id: str, gift_id: str) -> bool:
+        # 用 IS 而不是 =：旧版本/降级期间写入的行 gift_id 可能是 NULL，
+        # SQL 的 `NULL = NULL` 不成立，会导致这条赠送永远删不掉。
         cursor = await self._db.execute(
-            "DELETE FROM pending_gifts WHERE group_id=? AND receiver_id=? AND gift_id=?",
+            "DELETE FROM pending_gifts WHERE group_id=? AND receiver_id=? AND gift_id IS ?",
             (group_id, receiver_id, gift_id),
         )
         await self.commit()

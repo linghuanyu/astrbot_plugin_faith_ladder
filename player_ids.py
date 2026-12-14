@@ -32,14 +32,17 @@ async def move_player(conn, group_id, old, new):
 
 
 async def migrate_ids(conn, blocked):
-    """两阶段批量改键，支持同群的旧 ID 与目标 QQ 交叉或互换。"""
+    """两阶段批量改键，支持同群的旧 ID 与目标 QQ 交叉或互换。
+
+    返回本次实际纳入迁移的玩家行数（0 表示无事可做）。
+    """
     async with conn.execute('SELECT group_id, player_id, qq_id FROM players '
                             "WHERE qq_id IS NOT NULL AND qq_id <> '' AND player_id <> qq_id") as cur:
         rows = await cur.fetchall()
     moves = [(g, old, 'move:' + secrets.token_hex(16), qq)
              for g, old, qq in rows if g not in blocked]
     if not moves:
-        return
+        return 0
     await conn.execute('''CREATE TEMP TABLE id_map (
         gid TEXT, old TEXT, tmp TEXT, new TEXT,
         PRIMARY KEY (gid, old), UNIQUE(gid, tmp), UNIQUE(gid, new))''')
@@ -60,3 +63,4 @@ async def migrate_ids(conn, blocked):
                     WHERE gid={table}.group_id AND {src}={table}.{col})
                 WHERE (group_id, {col}) IN (SELECT gid, {src} FROM id_map)''')
     await conn.execute('DROP TABLE id_map')
+    return len(moves)
