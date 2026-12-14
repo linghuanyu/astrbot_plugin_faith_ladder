@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parent.parent
 # 属性名 → (文件, 类名)。插件里对这些对象的方法调用会被逐一核对。
 SERVICES = {
     "db_manager": ("db_manager.py", "DatabaseManager"),
+    "player_resolver": ("player_resolver.py", "PlayerResolver"),
     "ladder_service": ("ladder_service.py", "LadderService"),
     "permission_service": ("permission_service.py", "PermissionService"),
     "cooldown_manager": ("cooldown.py", "CooldownManager"),

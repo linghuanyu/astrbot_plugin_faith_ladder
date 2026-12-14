@@ -2,10 +2,9 @@
 Ladder service - core business logic for score management.
 """
 
-import json
+import aiosqlite
 import re
 import time
-from dataclasses import dataclass
 from typing import Optional, List, Dict, Any, Tuple, Callable, Awaitable
 from astrbot_plugin_faith_ladder import constants
 from astrbot_plugin_faith_ladder.models import Player, VALID_CLASSES, VALID_PATHS, FAITH_TO_PATH
@@ -20,7 +19,7 @@ from astrbot_plugin_faith_ladder.message_formatter import (
     format_faith_line,
 )
 from astrbot_plugin_faith_ladder.messages import PLAYER_NOT_FOUND
-from astrbot_plugin_faith_ladder.lottery_messages import ITEM_AMBIGUOUS
+from astrbot_plugin_faith_ladder.gift_service import GiftService, GiftSendOutcome
 from astrbot_plugin_faith_ladder.plugin_config import cfg_get
 from astrbot_plugin_faith_ladder.terms import patron_abandoned_oath
 from astrbot_plugin_faith_ladder.item_utils import (
@@ -28,7 +27,7 @@ from astrbot_plugin_faith_ladder.item_utils import (
     format_item_display,
     extract_item_quantity,
 )
-from astrbot_plugin_faith_ladder.text_utils import chunk_texts, render_template, to_halfwidth
+from astrbot_plugin_faith_ladder.text_utils import render_template, to_halfwidth
 
 try:
     from astrbot.api import logger
@@ -39,36 +38,6 @@ except ImportError:
 # 单个道具一次批量录入的数量上限。解析时按数量展开成列表，不设上限的话
 # 一条 `铁剑*2000000` 就能让插件吃掉几十 MB 内存。
 MAX_ITEM_QUANTITY = 9999
-
-
-class _QqBindConflict(Exception):
-    """事务内发现该 QQ 刚被别的玩家绑走：抛错以触发 transaction() 整体回滚。
-
-    不能用 return：return 从 `async with` 块里出来时事务会正常提交。
-    """
-
-
-class _GiftAbort(Exception):
-    """赠送事务内中止：抛出以触发 transaction() 回滚已扣道具/点数。"""
-
-    def __init__(self, code: str, message: str):
-        super().__init__(message)
-        self.code = code
-        self.message = message
-
-
-@dataclass
-class GiftSendOutcome:
-    """赠送发起结果；成功时手续费已扣、道具已从发送方扣下并写入 pending。"""
-
-    ok: bool
-    code: str
-    message: str = ""
-    item_name: Optional[str] = None
-    grade: Optional[str] = None
-    quantity: int = 0
-    cost: int = 0
-    balance: Optional[int] = None
 
 
 class LadderService:
@@ -90,6 +59,7 @@ class LadderService:
         config_getter：返回当前配置；目前只用于 `inventory_capacity`（仍可在 WebUI 配）。
         """
         self.db = db_manager
+        self.gifts = GiftService(self)
         self._ttl_getter = ttl_getter
         self._config_getter = config_getter
         # 排行榜缓存：{(group_id, limit, min_score): (players, timestamp)}
@@ -284,20 +254,16 @@ class LadderService:
         Add scores to a player. Player must already exist.
         Returns (success, message).
         """
-        # Check player exists (do NOT auto-create)
-        existing = await self.db.get_player(group_id, target_player_id)
-        if not existing:
-            return False, PLAYER_NOT_FOUND.format(name=target_player_name)
-
-        # Update scores
-        updated = await self.db.update_scores(
-            group_id, target_player_id,
-            ladder_delta, pilgrimage_delta,
-            operator_id, reason
-        )
-
-        if not updated:
-            return False, PLAYER_NOT_FOUND.format(name=target_player_name)
+        async with self.db.transaction():
+            existing = await self.db.get_player(group_id, target_player_id)
+            if not existing or existing.player_name != target_player_name:
+                return False, PLAYER_NOT_FOUND.format(name=target_player_name)
+            updated = await self.db.update_scores(
+                group_id, target_player_id, ladder_delta, pilgrimage_delta,
+                operator_id, reason, commit=False,
+            )
+            if not updated:
+                raise RuntimeError('积分写入失败')
 
         # 失效排行榜缓存（积分变化后排行榜可能变化）
         self.invalidate_leaderboard_cache(group_id)
@@ -464,59 +430,32 @@ class LadderService:
         if not Player.validate_faith(faith_name):
             return False, f"无效命途: {faith_name}。可选: {'/'.join(VALID_PATHS)}"
 
-        # Check if player already exists
-        existing = await self.db.get_player_by_name(group_id, player_name)
-        if existing:
-            return False, f"玩家 {player_name} 已存在，无法重复录入。"
-
-        # Check QQ uniqueness up-front (friendly error before inserting)
-        if qq_id:
-            existing_qq = await self.db.get_player_by_qq(group_id, str(qq_id))
-            if existing_qq:
-                return False, (
-                    f"QQ {qq_id} 已被玩家 {existing_qq.player_name} 绑定，"
-                    "一个 QQ 在同一群只能绑定一个玩家。"
-                )
-
-        # 以下四步 + QQ 绑定必须整体成立，包进 transaction()：块内期间别的命令
-        # 无法执行提交，QQ 绑定失败时 rollback 才真的能撤销（此前各子操作共用
-        # 一条连接但各自 commit，"注册回滚"只是句谎话）
-        player_id = f"name:{player_name}"
+        qq_id = str(qq_id) if qq_id else None
+        if qq_id and not (qq_id.isascii() and qq_id.isdigit()):
+            return False, "无效 QQ 号。"
         try:
             async with self.db.transaction():
-                await self.db.upsert_player(
-                    group_id, player_id, player_name,
-                    initial_ladder=ladder_score,
-                    initial_pilgrimage=pilgrimage_score,
-                    commit=False,
-                )
-
-                # Set class and faith
-                await self.db.set_player_class(group_id, player_id, class_name, faith_name, commit=False)
-
-                # 具体信仰（如"繁荣"）：名片里解析到就一并落库，查询/文案/主题消息都用它
-                if specific_faith:
-                    await self.db.set_player_specific_faith(
-                        group_id, player_id, specific_faith, commit=False
-                    )
-
-                # Record in score history
-                await self.db.update_scores(
-                    group_id, player_id, 0, 0,
-                    operator_id, f"录入玩家: {player_name}",
-                    commit=False,
-                )
-
-                # Bind QQ if provided
-                if qq_id:
-                    qq_binding_ok = await self.db.set_player_qq(
-                        group_id, player_id, str(qq_id), commit=False
-                    )
-                    if not qq_binding_ok:
-                        # Race: another player bound this QQ between our check and now
-                        raise _QqBindConflict(str(qq_id))
-        except _QqBindConflict as conflict:
-            return False, f"QQ {conflict} 已被其他玩家绑定，注册回滚。"
+                if await self.db.get_player_by_name(group_id, player_name):
+                    return False, f"玩家 {player_name} 已存在，无法重复录入。"
+                owner = await self.db.get_player_by_qq(group_id, qq_id) if qq_id else None
+                if owner:
+                    return False, f"QQ {qq_id} 已被玩家 {owner.player_name} 绑定，一个 QQ 在同一群只能绑定一个玩家。"
+                player_id = await self.db.insert_player(group_id, player_name, qq_id)
+                if not await self.db.set_player_class(
+                    group_id, player_id, class_name, faith_name, commit=False,
+                ):
+                    raise RuntimeError('注册职业写入失败')
+                if specific_faith and not await self.db.set_player_specific_faith(
+                    group_id, player_id, specific_faith, commit=False,
+                ):
+                    raise RuntimeError('注册信仰写入失败')
+                if not await self.db.update_scores(
+                    group_id, player_id, ladder_score, pilgrimage_score,
+                    operator_id, f"录入玩家: {player_name}", commit=False,
+                ):
+                    raise RuntimeError('注册初始积分写入失败')
+        except aiosqlite.IntegrityError:
+            return False, "玩家名或 QQ 编号存在冲突，注册回滚。"
 
         # 新玩家会影响榜单名次，必须失效缓存（否则榜单最多陈旧 30 秒）
         self.invalidate_leaderboard_cache(group_id)
@@ -857,39 +796,39 @@ class LadderService:
         返回 (成功, 消息, 因储物空间已满而未放入的道具展示串)。
         满了只拦「新增一种」：已持有的同种道具照常叠加（见 add_item_capped）。
         """
-        player = await self.db.get_player_by_name(group_id, player_name)
-        if not player:
-            return False, PLAYER_NOT_FOUND.format(name=player_name), []
-        if any(quantity <= 0 for _, quantity in items):
-            return False, "数量必须为正整数", []
-        # 形如「(B)」的输入会解析出空基础名，落库后是一个没有名字的道具
-        if any(not (parse_item_full_name(raw)[0] or "").strip() for raw, _ in items):
-            return False, "道具名不能为空", []
-        capacity = self.inventory_capacity()
-        details = []
-        rejected = []
-        for raw_name, quantity in items:
-            base_name, grade = parse_item_full_name(raw_name)
-            added = await self.db.add_item_capped(
-                group_id, player.player_id, base_name, quantity,
-                capacity=capacity, grade=grade,
-            )
-            if added:
-                details.append(format_item_display(base_name, grade, quantity))
-            else:
-                rejected.append(format_item_display(base_name, grade, quantity))
-        await self.db.commit()
+        async with self.db.transaction():
+            player = await self.db.get_player_by_name(group_id, player_name)
+            if not player:
+                return False, PLAYER_NOT_FOUND.format(name=player_name), []
+            if any(quantity <= 0 for _, quantity in items):
+                return False, "数量必须为正整数", []
+            # 形如「(B)」的输入会解析出空基础名，落库后是一个没有名字的道具
+            if any(not (parse_item_full_name(raw)[0] or "").strip() for raw, _ in items):
+                return False, "道具名不能为空", []
+            capacity = self.inventory_capacity()
+            details = []
+            rejected = []
+            for raw_name, quantity in items:
+                base_name, grade = parse_item_full_name(raw_name)
+                added = await self.db.add_item_capped(
+                    group_id, player.player_id, base_name, quantity,
+                    capacity=capacity, grade=grade,
+                )
+                if added:
+                    details.append(format_item_display(base_name, grade, quantity))
+                else:
+                    rejected.append(format_item_display(base_name, grade, quantity))
 
-        msg_parts = []
-        if details:
-            msg_parts.append(f"已赐予 {player_name}: {', '.join(details)}")
-        if rejected:
-            msg_parts.append(
-                f"储物空间已满（上限 {capacity} 种），以下道具未放入: {', '.join(rejected)}"
-            )
-        if not msg_parts:
-            return False, "未能放入任何道具。", rejected
-        return bool(details), "\n".join(msg_parts), rejected
+            msg_parts = []
+            if details:
+                msg_parts.append(f"已赐予 {player_name}: {', '.join(details)}")
+            if rejected:
+                msg_parts.append(
+                    f"储物空间已满（上限 {capacity} 种），以下道具未放入: {', '.join(rejected)}"
+                )
+            if not msg_parts:
+                return False, "未能放入任何道具。", rejected
+            return bool(details), "\n".join(msg_parts), rejected
 
     async def take_items(self, group_id: str, player_name: str, items: List[Tuple[str, Optional[int]]]) -> Tuple[bool, str]:
         """收回道具。items: [(道具名（可能含等级）, 数量或None), ...]。None=全部收回。
@@ -898,74 +837,74 @@ class LadderService:
         优先收回"无等级"那一行，没有才退而取同名中等级最低的一行。
         （同名不同等级现在是独立行，不再有"按名字匹配到哪行都行"的余地）
         """
-        player = await self.db.get_player_by_name(group_id, player_name)
-        if not player:
-            return False, PLAYER_NOT_FOUND.format(name=player_name)
-        success_details = []
-        fail_details = []
-        extra_notes = []  # 「全部收回」时同名其它等级的提示
-        # 一次读全量，循环内只改本地副本：此前每件道具都要重查一遍玩家的全部道具
-        # （收回 N 件 = N 次全表查询）。副本里的行与 found_items 共享同一个 dict，
-        # 因此同一件道具被请求两次时，第二次看到的是扣减后的数量。
-        inventory = list(await self.db.get_player_items(group_id, player.player_id))
-        for raw_name, quantity in items:
-            base_name, grade = parse_item_full_name(raw_name)
-            found_items = [i for i in inventory if i["item_name"] == base_name]
-            match = self._pick_item_row(found_items, grade)
-            if not match:
-                fail_details.append(f"收回失败：{player_name} 没有道具 {base_name}")
-                continue
-            actual_grade = match["grade"]
-            actual_qty = match["quantity"]
-            if quantity is not None and quantity <= 0:
-                fail_details.append(f"收回失败：{base_name} 的数量必须为正整数")
-                continue
-            if quantity is not None and quantity > actual_qty:
-                fail_details.append(f"收回失败：{player_name} 的 {base_name} 只有 {actual_qty} 个")
-                continue
-            if not await self.db.remove_item(group_id, player.player_id, base_name, quantity,
-                                             grade=actual_grade, require_sufficient=True):
-                # 预读与扣减之间被并发扣走：本地副本已经不准，重读一次再继续
-                inventory = list(await self.db.get_player_items(group_id, player.player_id))
-                fail_details.append(f"收回失败：{player_name} 的 {base_name} 数量不足（可能刚被其他操作扣走）")
-                continue
-            # 扣减成功，同步本地副本（数量归零就整行移出，避免下一次按"还剩 0 个"报错）。
-            # 按身份而不是相等来剔除：dict 相等判定在语义上是"另一行也可能相等"，容易读错。
-            if quantity is None:
-                inventory = [i for i in inventory if i is not match]
-            else:
-                match["quantity"] = actual_qty - quantity
-                if match["quantity"] <= 0:
+        async with self.db.transaction():
+            player = await self.db.get_player_by_name(group_id, player_name)
+            if not player:
+                return False, PLAYER_NOT_FOUND.format(name=player_name)
+            success_details = []
+            fail_details = []
+            extra_notes = []  # 「全部收回」时同名其它等级的提示
+            # 一次读全量，循环内只改本地副本：此前每件道具都要重查一遍玩家的全部道具
+            # （收回 N 件 = N 次全表查询）。副本里的行与 found_items 共享同一个 dict，
+            # 因此同一件道具被请求两次时，第二次看到的是扣减后的数量。
+            inventory = list(await self.db.get_player_items(group_id, player.player_id))
+            for raw_name, quantity in items:
+                base_name, grade = parse_item_full_name(raw_name)
+                found_items = [i for i in inventory if i["item_name"] == base_name]
+                match = self._pick_item_row(found_items, grade)
+                if not match:
+                    fail_details.append(f"收回失败：{player_name} 没有道具 {base_name}")
+                    continue
+                actual_grade = match["grade"]
+                actual_qty = match["quantity"]
+                if quantity is not None and quantity <= 0:
+                    fail_details.append(f"收回失败：{base_name} 的数量必须为正整数")
+                    continue
+                if quantity is not None and quantity > actual_qty:
+                    fail_details.append(f"收回失败：{player_name} 的 {base_name} 只有 {actual_qty} 个")
+                    continue
+                if not await self.db.remove_item(group_id, player.player_id, base_name, quantity,
+                                                 grade=actual_grade, require_sufficient=True):
+                    # 预读与扣减之间被并发扣走：本地副本已经不准，重读一次再继续
+                    inventory = list(await self.db.get_player_items(group_id, player.player_id))
+                    fail_details.append(f"收回失败：{player_name} 的 {base_name} 数量不足（可能刚被其他操作扣走）")
+                    continue
+                # 扣减成功，同步本地副本（数量归零就整行移出，避免下一次按"还剩 0 个"报错）。
+                # 按身份而不是相等来剔除：dict 相等判定在语义上是"另一行也可能相等"，容易读错。
+                if quantity is None:
                     inventory = [i for i in inventory if i is not match]
-            if quantity is None:
-                # 全部收回，显示实际收回数量
-                success_details.append(format_item_display(base_name, actual_grade, actual_qty))
-                # 同名其它等级不会被这次操作碰到，明确提示，免得以为已经全清
-                others = [
-                    i for i in found_items
-                    if (i["item_name"], i["grade"]) != (base_name, actual_grade)
-                ]
-                if others:
-                    more = "、".join(
-                        format_item_display(i["item_name"], i["grade"], i["quantity"])
-                        for i in others
-                    )
-                    extra_notes.append(f"{base_name} 另有 {more}，本次未收回")
-            else:
-                success_details.append(format_item_display(base_name, actual_grade, quantity))
-        await self.db.commit()
+                else:
+                    match["quantity"] = actual_qty - quantity
+                    if match["quantity"] <= 0:
+                        inventory = [i for i in inventory if i is not match]
+                if quantity is None:
+                    # 全部收回，显示实际收回数量
+                    success_details.append(format_item_display(base_name, actual_grade, actual_qty))
+                    # 同名其它等级不会被这次操作碰到，明确提示，免得以为已经全清
+                    others = [
+                        i for i in found_items
+                        if (i["item_name"], i["grade"]) != (base_name, actual_grade)
+                    ]
+                    if others:
+                        more = "、".join(
+                            format_item_display(i["item_name"], i["grade"], i["quantity"])
+                            for i in others
+                        )
+                        extra_notes.append(f"{base_name} 另有 {more}，本次未收回")
+                else:
+                    success_details.append(format_item_display(base_name, actual_grade, quantity))
 
-        result_msg = (
-            f"已从 {player_name} 收回: {', '.join(success_details)}"
-            if success_details else "\n".join(fail_details)
-        )
-        if extra_notes:
-            result_msg += "\n（" + "；".join(extra_notes) + "，如需收回请写明等级）"
-        if not success_details:
-            return False, result_msg
-        if not fail_details:
-            return True, result_msg
-        return True, result_msg + "\n" + "\n".join(fail_details)
+            result_msg = (
+                f"已从 {player_name} 收回: {', '.join(success_details)}"
+                if success_details else "\n".join(fail_details)
+            )
+            if extra_notes:
+                result_msg += "\n（" + "；".join(extra_notes) + "，如需收回请写明等级）"
+            if not success_details:
+                return False, result_msg
+            if not fail_details:
+                return True, result_msg
+            return True, result_msg + "\n" + "\n".join(fail_details)
 
     # === 状态 ===
 
@@ -1067,116 +1006,9 @@ class LadderService:
         receiver_id: str, receiver_name: str,
         raw_item_name: str, quantity: int,
     ) -> GiftSendOutcome:
-        """发起赠送：扣道具 + 扣手续费 + 写 pending 在同一事务里完成。
-
-        手续费按**实际扣下的等级** × 数量计；无等级/非标准等级拒绝。
-        成功后才写入 pending；任何失败整体回滚，不留下已扣道具或已扣点数。
-        成功后手续费不退——拒绝、超时、接收方接受时容量不足都不退。
-        """
-        if quantity <= 0:
-            return GiftSendOutcome(False, "bad_quantity", "数量必须为正整数")
-        if str(sender_id) == str(receiver_id):
-            return GiftSendOutcome(False, "same_player", "不能赠送给自己。")
-
-        base_name, input_grade = parse_item_full_name(raw_item_name)
-        try:
-            async with self.db.transaction_savepoint():
-                receiver = await self.db.get_player(group_id, receiver_id)
-                if not receiver:
-                    return GiftSendOutcome(
-                        False, "not_found",
-                        PLAYER_NOT_FOUND.format(name=receiver_name),
-                    )
-
-                if await self.db.get_pending_gift(group_id, receiver_id):
-                    return GiftSendOutcome(
-                        False, "pending_exists",
-                        f"{receiver_name} 有未处理的赠送，请先接受或拒绝后再发起新的赠送。",
-                    )
-
-                # 同名多等级又没写等级：不让 _pick_item_row 静默选一行（尤其是
-                # 无等级行），否则扣下的等级和玩家以为的不是同一件。
-                candidates = [
-                    i for i in await self.db.get_player_items(group_id, sender_id)
-                    if i["item_name"] == base_name
-                ]
-                if input_grade is None and len({i["grade"] for i in candidates}) > 1:
-                    return GiftSendOutcome(False, "ambiguous", ITEM_AMBIGUOUS)
-
-                success, msg, base_name, grade = await self.deduct_item(
-                    group_id, sender_id, sender_name, raw_item_name, quantity,
-                    commit=False,
-                )
-                if not success:
-                    return GiftSendOutcome(False, "item_not_found", msg)
-
-                # 接收方放不下就当场中止；道具因事务回滚自动回到发送方。
-                # 与旧实现一致：查询本身出错时按“放得下”放行，权威判定在
-                # 接收方的 receive_item(capped=True)。
-                try:
-                    has_room = await self.inventory_has_room(
-                        group_id, receiver_id, base_name, grade
-                    )
-                    if not has_room:
-                        used = len(await self.db.get_player_items(group_id, receiver_id))
-                except Exception as e:
-                    logger.warning(f"[Gift] 容量预检失败，按可放入处理: {e}")
-                    has_room, used = True, 0
-                if not has_room:
-                    raise _GiftAbort(
-                        "receiver_full",
-                        f"{receiver_name} 的储物空间已满"
-                        f"（{used}/{self.inventory_capacity()} 种），道具已退回。",
-                    )
-
-                unit_cost = constants.GIFT_POINT_COSTS.get(grade)
-                if unit_cost is None:
-                    raise _GiftAbort(
-                        "ungraded",
-                        f"{base_name} 没有有效等级，不能赠送；请先由诸神定级。",
-                    )
-                cost = unit_cost * quantity
-                status, balance = await self.db.update_faith_points(
-                    group_id, sender_id, -cost,
-                    operator_id=sender_id, reason="赠送道具手续费",
-                    commit=False, require_sufficient=True,
-                )
-                if status == "not_found":
-                    raise _GiftAbort(
-                        "not_found",
-                        PLAYER_NOT_FOUND.format(name=sender_name),
-                    )
-                if status != "ok":
-                    raise _GiftAbort(
-                        "insufficient_points",
-                        f"信仰点不足：赠送手续费需要 {cost}，当前 {balance or 0}。",
-                    )
-
-                items_json = json.dumps({
-                    "item_name": base_name,
-                    "grade": grade,
-                    "quantity": quantity,
-                    "point_cost": cost,
-                }, ensure_ascii=False)
-                if not await self.db.save_pending_gift(
-                    group_id, str(receiver_id), str(sender_id), sender_name,
-                    receiver_name, items_json, commit=False,
-                ):
-                    # 并发下另一笔赠送抢先落库：连同已经扣掉的点数和道具一起回滚。
-                    raise _GiftAbort(
-                        "pending_exists",
-                        f"{receiver_name} 有未处理的赠送，道具与信仰点已退回。",
-                    )
-
-                return GiftSendOutcome(
-                    True, "ok",
-                    f"已扣除 {sender_name} 信仰点 {cost}（余额 {balance}），"
-                    f"等待 {receiver_name} 接受。",
-                    item_name=base_name, grade=grade, quantity=quantity,
-                    cost=cost, balance=int(balance or 0),
-                )
-        except _GiftAbort as e:
-            return GiftSendOutcome(False, e.code, e.message)
+        return await self.gifts.send_gift(
+            group_id, sender_id, sender_name, receiver_id, receiver_name, raw_item_name, quantity,
+        )
 
     async def deduct_item(
         self, group_id: str, player_id: str, player_name: str,
@@ -1236,56 +1068,11 @@ class LadderService:
         return True, f"已收到 {format_item_display(item_name, grade, quantity)}"
 
     async def cleanup_expired_gifts(
-        self, max_age_seconds: int = 240,
+        self, max_age_seconds: int = constants.GIFT_TIMEOUT_SECONDS,
         notify: Optional[Callable[[str, str], Awaitable[None]]] = None,
         on_refunded: Optional[Callable[[str, str], None]] = None,
     ) -> int:
-        """清理超时的待处理赠送，退回道具给发送方。返回退回数量。
-        notify(group_id, text) 用于向原群发送超时通知，可选。
-        on_refunded(group_id, receiver_id) 用于让调用方清理自己的内存缓存，可选。
-
-        通知按群收集、循环结束后每群一次发出：同一轮里退回多件时不再一件一条，
-        文案过长再按 `chunk_texts` 拆成尽量少的几条。
-        """
-        expired = await self.db.get_expired_pending_gifts(max_age_seconds)
-        refunded = 0
-        notifications: Dict[str, List[str]] = {}
-        for gift in expired:
-            try:
-                items = gift["items"]
-                # 先认领（删除记录）再退款：并发下只有一方能删到，避免重复退款
-                if not await self.db.delete_pending_gift(gift["group_id"], gift["receiver_id"]):
-                    continue
-                if on_refunded:
-                    try:
-                        on_refunded(gift["group_id"], gift["receiver_id"])
-                    except Exception as e:
-                        logger.error(f"[GiftCleanup] 内存缓存清理失败: {e}")
-                await self.receive_item(
-                    gift["group_id"], gift["sender_id"], gift["sender_name"],
-                    items["item_name"], items["quantity"], grade=items.get("grade")
-                )
-                refunded += 1
-                display = format_item_display(items["item_name"], items.get("grade"), items["quantity"])
-                logger.info(
-                    f"[GiftCleanup] 超时退回：{gift['sender_name']} -> {gift['receiver_name']} "
-                    f"({display})"
-                )
-                if notify:
-                    notifications.setdefault(str(gift["group_id"]), []).append(
-                        f"⏰ 赠送超时自动退回：{gift['sender_name']} → {gift['receiver_name']} 的 {display} 已退回发送方"
-                    )
-            except Exception as e:
-                logger.error(f"[GiftCleanup] 退回失败（{gift['sender_name']} -> {gift['receiver_name']}）: {e}")
-
-        if notify:
-            for group_id, lines in notifications.items():
-                for chunk in chunk_texts(lines, sep="\n"):
-                    try:
-                        await notify(group_id, chunk)
-                    except Exception as e:
-                        logger.error(f"[GiftCleanup] 通知发送失败: {e}")
-        return refunded
+        return await self.gifts.cleanup_expired_gifts(max_age_seconds, notify, on_refunded)
 
     async def clear_items(self, group_id: str, player_name: str, raw_name: Optional[str] = None) -> Tuple[bool, str]:
         """清除储物空间。raw_name=None → 清空全部；指定道具名 → 清除该道具（可含等级）。"""

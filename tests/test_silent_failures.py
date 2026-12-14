@@ -24,10 +24,6 @@ PRODUCTION_FILES = sorted(ROOT.glob("*.py")) + sorted((ROOT / "commands").glob("
 
 # 允许静默的位置：(文件相对路径, 所在函数名) -> 理由
 ALLOWED = {
-    ("db_manager.py", "rollback"): (
-        "最佳努力回滚：调用方已经记过原始异常，这里再记一次就是重复日志；"
-        "而且连接已损坏时继续调用日志接口未必安全。"
-    ),
     ("qq_admin_handle.py", "try_delete"): (
         "撤回多条历史消息时单条失败属预期（消息可能已被撤回或权限不足），"
         "该指令本身就是「成功即静默」语义，见函数 docstring。"

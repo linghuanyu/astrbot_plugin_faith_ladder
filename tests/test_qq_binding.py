@@ -22,7 +22,7 @@ class TestQQBindingDB:
         assert ok is True
         player = await db_manager.get_player_by_qq("g1", "123456")
         assert player is not None
-        assert player.player_id == "u1"
+        assert player.player_id == "123456"
         assert player.qq_id == "123456"
 
     async def test_set_player_qq_unique_conflict(self, db_manager):
@@ -37,9 +37,9 @@ class TestQQBindingDB:
         """Re-binding same QQ to same player succeeds (idempotent)."""
         await db_manager.upsert_player("g1", "u1", "Alice")
         assert await db_manager.set_player_qq("g1", "u1", "123456") is True
-        assert await db_manager.set_player_qq("g1", "u1", "123456") is True
+        assert await db_manager.set_player_qq("g1", "123456", "123456") is True
         player = await db_manager.get_player_by_qq("g1", "123456")
-        assert player.player_id == "u1"
+        assert player.player_id == "123456"
 
     async def test_qq_binding_isolated_per_group(self, db_manager):
         """Same QQ can be bound to different players in different groups."""
@@ -49,8 +49,8 @@ class TestQQBindingDB:
         assert await db_manager.set_player_qq("g2", "u2", "123456") is True
         p1 = await db_manager.get_player_by_qq("g1", "123456")
         p2 = await db_manager.get_player_by_qq("g2", "123456")
-        assert p1.player_id == "u1"
-        assert p2.player_id == "u2"
+        assert p1.player_id == p2.player_id == "123456"
+        assert (p1.player_name, p2.player_name) == ("Alice", "Bob")
 
     async def test_player_model_has_qq_id(self, db_manager):
         """Player model exposes qq_id after row_to_player."""
@@ -58,7 +58,8 @@ class TestQQBindingDB:
         p = await db_manager.get_player("g1", "u1")
         assert p.qq_id is None
         await db_manager.set_player_qq("g1", "u1", "999999")
-        p = await db_manager.get_player("g1", "u1")
+        assert await db_manager.get_player("g1", "u1") is None
+        p = await db_manager.get_player("g1", "999999")
         assert p.qq_id == "999999"
 
 
@@ -70,12 +71,12 @@ class TestRebindQQ:
         """Rebinding changes the player's QQ, old QQ becomes free."""
         await db_manager.upsert_player("g1", "u1", "Alice")
         await db_manager.set_player_qq("g1", "u1", "111111")
-        ok, msg, old = await db_manager.rebind_player_qq("g1", "u1", "222222")
+        ok, msg, old = await db_manager.rebind_player_qq("g1", "111111", "222222")
         assert ok is True
         assert old == "111111"
         # new QQ bound
         p = await db_manager.get_player_by_qq("g1", "222222")
-        assert p.player_id == "u1"
+        assert p.player_id == "222222"
         # old QQ free
         assert await db_manager.get_player_by_qq("g1", "111111") is None
 
@@ -85,22 +86,22 @@ class TestRebindQQ:
         await db_manager.upsert_player("g1", "u2", "Bob")
         await db_manager.set_player_qq("g1", "u1", "111111")
         await db_manager.set_player_qq("g1", "u2", "222222")
-        ok, msg, old = await db_manager.rebind_player_qq("g1", "u1", "222222")
+        ok, msg, old = await db_manager.rebind_player_qq("g1", "111111", "222222")
         assert ok is False
         assert "Bob" in msg
         # Original bindings preserved
-        assert (await db_manager.get_player_by_qq("g1", "111111")).player_id == "u1"
-        assert (await db_manager.get_player_by_qq("g1", "222222")).player_id == "u2"
+        assert (await db_manager.get_player_by_qq("g1", "111111")).player_id == "111111"
+        assert (await db_manager.get_player_by_qq("g1", "222222")).player_id == "222222"
 
     async def test_rebind_same_qq_idempotent(self, db_manager):
         """Rebinding to the same QQ succeeds (no-op)."""
         await db_manager.upsert_player("g1", "u1", "Alice")
         await db_manager.set_player_qq("g1", "u1", "111111")
-        ok, msg, old = await db_manager.rebind_player_qq("g1", "u1", "111111")
+        ok, msg, old = await db_manager.rebind_player_qq("g1", "111111", "111111")
         assert ok is True
         assert old == "111111"
         p = await db_manager.get_player_by_qq("g1", "111111")
-        assert p.player_id == "u1"
+        assert p.player_id == "111111"
 
     async def test_rebind_unbound_player(self, db_manager):
         """Rebinding an unbound player acts as first-time bind."""
@@ -109,7 +110,7 @@ class TestRebindQQ:
         assert ok is True
         assert old is None
         p = await db_manager.get_player_by_qq("g1", "333333")
-        assert p.player_id == "u1"
+        assert p.player_id == "333333"
 
 
 @pytest.mark.asyncio

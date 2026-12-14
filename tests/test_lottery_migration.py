@@ -5,6 +5,7 @@ import sqlite3
 import pytest
 
 from astrbot_plugin_faith_ladder.db_manager import (
+    MIGRATION_IDENTITY,
     MIGRATION_ITEM_GRADE,
     MIGRATION_ITEM_NAMES,
     DatabaseManager,
@@ -76,9 +77,9 @@ async def test_old_players_table_is_extended(temp_data_dir):
 
 
 @pytest.mark.asyncio
-async def test_no_new_migration_ledger_entries(temp_data_dir):
+async def test_lottery_needs_no_extra_migration_ledger_entries(temp_data_dir):
     db = DatabaseManager(temp_data_dir)
     await db.initialize()
     await db.close()
     rows = _raw(temp_data_dir / "ladder.db", "SELECT name FROM schema_migrations")
-    assert {r[0] for r in rows} == {MIGRATION_ITEM_NAMES, MIGRATION_ITEM_GRADE}
+    assert {r[0] for r in rows} == {MIGRATION_ITEM_NAMES, MIGRATION_ITEM_GRADE, MIGRATION_IDENTITY}

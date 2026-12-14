@@ -221,8 +221,13 @@ class GateMixin:
         注意两种静默不同：群访问控制不抢事件（让其他插件/AI 正常处理）；
         功能开关关闭则 stop_event（这是本插件的指令，关掉后不该再由 AI 代答）。
         """
-        if self._group_access_blocked(self._get_group_id(event)):
+        group_id = self._get_group_id(event)
+        if not group_id or self._group_access_blocked(group_id):
             return True, None
+
+        blocked = getattr(getattr(self, 'db_manager', None), 'identity_blocked', None)
+        if blocked and blocked(group_id):
+            return True, '本群玩家身份数据冲突，请联系管理员检查迁移日志。'
 
         if self._feature_disabled(action):
             feature_key = ACTION_FEATURE.get(action or "", "")

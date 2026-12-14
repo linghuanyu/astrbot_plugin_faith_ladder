@@ -110,8 +110,9 @@ class TestPendingGiftSemantics:
         await service.db.save_pending_gift(
             "g1", "u2", "u1", "Alice", "Bob", self._items("铁剑", 1)
         )
-        assert await service.db.delete_pending_gift("g1", "u2") is True
-        assert await service.db.delete_pending_gift("g1", "u2") is False
+        gift = await service.db.get_pending_gift("g1", "u2")
+        assert await service.db.delete_pending_gift("g1", "u2", gift["gift_id"]) is True
+        assert await service.db.delete_pending_gift("g1", "u2", gift["gift_id"]) is False
 
     @pytest.mark.asyncio
     async def test_cleanup_expired_gifts_refunds_once(self, service):

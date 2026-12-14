@@ -321,3 +321,12 @@ class TestNoScatteredNormalization:
             "NFKC 折叠请走 text_utils.to_halfwidth（它的 docstring 写明了适用范围），"
             "散落各处迟早会折到玩家名上：\n" + "\n".join(offenders)
         )
+
+
+async def test_cannot_score_by_former_name(plugin_factory):
+    async with plugin_factory() as p:
+        db = p.db_manager
+        assert (await db.rename_player_by_name(GROUP, '张三', '小张'))[0]
+        replies = [r async for r in p._add_score_impl(_Event(ADMIN, '录入积分 张三 16 0'))]
+        assert replies and '张三' in replies[0]
+        assert (await db.get_player_by_name(GROUP, '小张')).ladder_score == 1000

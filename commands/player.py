@@ -601,11 +601,15 @@ class PlayerCommandsMixin:
             yield event.plain_result(f"玩家 {player.player_name} 已绑定 QQ {target_qq}，无需重复绑定。")
             return
 
+        if player.qq_id:
+            yield event.plain_result("该玩家已有 QQ 绑定，请使用「换绑QQ」。")
+            return
         ok = await self.db_manager.set_player_qq(group_id, player.player_id, target_qq)
         if not ok:
             yield event.plain_result("绑定失败：QQ 已被其他玩家绑定。")
             return
 
+        self.ladder_service.invalidate_leaderboard_cache(group_id)
         yield event.plain_result(
             f"已绑定：玩家 {player.player_name} ↔ QQ {target_qq}\n"
             "后续该玩家可使用需鉴权的指令（赠送/接受/拒绝道具等）。"
@@ -673,6 +677,7 @@ class PlayerCommandsMixin:
             yield event.plain_result(msg)
             return
 
+        self.ladder_service.invalidate_leaderboard_cache(group_id)
         if old_qq:
             yield event.plain_result(
                 f"已换绑：玩家 {player.player_name} 的 QQ {old_qq} → {new_qq}"

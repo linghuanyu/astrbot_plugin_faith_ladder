@@ -117,6 +117,8 @@ LOTTERY_REPLAY_MINUTES = 1440
 
 # ========== 赠送道具 ==========
 
+GIFT_TIMEOUT_SECONDS = 240
+
 # 每件手续费（信仰点）；按实际扣下的等级 × 数量计。
 # 无等级或非标准等级不可赠送；成功后手续费不退。
 GIFT_POINT_COSTS = {

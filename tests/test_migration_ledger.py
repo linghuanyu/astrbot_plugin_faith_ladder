@@ -15,6 +15,7 @@ import pytest
 import pytest_asyncio
 
 from astrbot_plugin_faith_ladder.db_manager import (
+    MIGRATION_IDENTITY,
     MIGRATION_ITEM_GRADE,
     MIGRATION_ITEM_NAMES,
     DatabaseManager,
@@ -39,13 +40,13 @@ def _markers(db_path):
 
 @pytest.mark.asyncio
 async def test_first_start_records_both_migrations(temp_data_dir):
-    """首次启动把两条数据迁移都记账，之后不必再全表扫。"""
+    """首次启动把数据迁移都记账，之后不必再全表扫。"""
     db = DatabaseManager(temp_data_dir)
     await db.initialize()
     await db.close()
 
     assert _markers(temp_data_dir / "ladder.db") == {
-        MIGRATION_ITEM_NAMES, MIGRATION_ITEM_GRADE,
+        MIGRATION_ITEM_NAMES, MIGRATION_ITEM_GRADE, MIGRATION_IDENTITY,
     }
 
 

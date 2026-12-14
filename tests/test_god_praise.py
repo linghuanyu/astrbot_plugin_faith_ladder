@@ -228,3 +228,45 @@ class TestPrayerTextGuard:
         logged = [r.getMessage() for r in caplog.records]
         assert any("同时配给了" in m and "诞育" in m and "湮灭" in m for m in logged), logged
         assert any("命运 的祷词为空" in m for m in logged), logged
+
+
+async def test_unbound_matching_card_cannot_pray(stubbed_astrbot):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    async with _plugin(prayer_score_enabled=True) as p:
+        db = p.db_manager
+        await db.upsert_player(GROUP, 'legacy', '甲')
+        await db.set_player_specific_faith(GROUP, 'legacy', '诞育')
+        event = _Event(PLAYER_QQ, PRAYER_诞育)
+        event.bot = SimpleNamespace(get_group_member_info=AsyncMock(return_value={'card': '【欺诈】战士 甲'}))
+        assert (await _pray(p, event))[0] == []
+        assert not await _count_daily_hits(p)
+        player = await db.get_player(GROUP, 'legacy')
+        assert player.specific_faith == '诞育' and player.class_ is None
+
+
+async def test_prayer_failure_and_concurrent_retry(stubbed_astrbot, monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+    import pytest
+
+    async with _plugin(prayer_score_enabled=True) as p:
+        db = p.db_manager
+        await db.upsert_player(GROUP, 'legacy', '甲')
+        await db.set_player_qq(GROUP, 'legacy', PLAYER_QQ)
+        monkeypatch.setattr(p, '_resolve_prayer_delta_range', lambda _: (2, 2))
+        args = (GROUP, PLAYER_QQ, '诞育', {'specific_faith': '诞育', 'class_': '战士'})
+        with monkeypatch.context() as mp:
+            mp.setattr(db, 'update_scores', AsyncMock(return_value=None))
+            with pytest.raises(RuntimeError):
+                await p._settle_prayer(*args)
+        assert not await _count_daily_hits(p)
+        before = await db.get_player(GROUP, PLAYER_QQ)
+        assert before.specific_faith is None and before.class_ is None
+        results = await asyncio.gather(p._settle_prayer(*args), p._settle_prayer(*args))
+        assert sum(bool(r) for r in results) == 1
+        after = await db.get_player(GROUP, PLAYER_QQ)
+        assert after.pilgrimage_score == before.pilgrimage_score + 2
+        assert (after.faith, after.specific_faith, after.class_) == ('生命', '诞育', '战士')
+        assert await _count_daily_hits(p) == 1

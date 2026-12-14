@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 from astrbot_plugin_faith_ladder import constants
 from astrbot_plugin_faith_ladder.cooldown import cooldown_check
 from astrbot_plugin_faith_ladder.messages import (
-    BATCH_ALL_SUCCESS, BATCH_COOLDOWN_MSG, BATCH_PARTIAL_SKIP, PERMISSION_DENIED,
+    BATCH_ALL_SUCCESS, BATCH_COOLDOWN_MSG, BATCH_PARTIAL_SKIP, PERMISSION_DENIED, PLAYER_NOT_FOUND,
 )
 from astrbot_plugin_faith_ladder.text_utils import to_halfwidth
 
@@ -68,7 +68,10 @@ class ScoreCommandsMixin:
 
         # 3.10.1 起固定允许负分
         target_player = await self.db_manager.get_player_by_name(group_id, target_name)
-        target_id = target_player.player_id if target_player else f"name:{target_name}"
+        if not target_player:
+            yield event.plain_result(PLAYER_NOT_FOUND.format(name=target_name))
+            return
+        target_id = target_player.player_id
 
         success, message = await self.ladder_service.add_score(
             group_id, target_id, target_name, ladder_delta, pilgrimage_delta, user_id

@@ -337,7 +337,6 @@ class TestGiftCapacity:
         host._receiver = Player(player_id="u1", group_id="g1", player_name="Alice")
         host._parse_item_args = parse_item_args
         host._get_args = lambda event, name: "Bob 盾牌 1"
-        host._get_valid_pending_gift = lambda group_id, rid: _no_pending()
 
         from astrbot_plugin_faith_ladder.commands.gift import GiftCommandsMixin as M
         results = [r async for r in M._gift_item_impl(host, _Event())]
@@ -345,10 +344,6 @@ class TestGiftCapacity:
         assert "已满" in results[0] and "已退回" in results[0]
         assert await env.get_pending_gift("g1", "u2") is None
         assert (await env.get_player_items("g1", "u1"))[0]["quantity"] == 1, "道具必须退回发送方"
-
-
-async def _no_pending():
-    return None
 
 
 # ── 「收回道具」编号模式 ──

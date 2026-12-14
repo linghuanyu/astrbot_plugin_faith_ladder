@@ -81,7 +81,11 @@ class AdminCommandsMixin:
                 yield event.plain_result("用法：天梯榜管理 删除 <玩家名>")
                 return
             target_name = parts[1]
+            player = await self.db_manager.get_player_by_name(group_id, target_name)
             deleted = await self.db_manager.delete_player_by_name(group_id, target_name)
+            if not deleted and player and await self.db_manager.has_pending_gifts(group_id, player.player_id):
+                yield event.plain_result("该玩家有未结算的赠送，请先处理赠送或等待超时退回后再删除。")
+                return
             if deleted:
                 self.ladder_service.invalidate_leaderboard_cache(group_id)
                 yield event.plain_result(f"已将玩家 {target_name} 数据在本宇宙删除。")
@@ -177,7 +181,7 @@ class AdminCommandsMixin:
             # 删光本群玩家/道具/状态，同样要求二次确认
             if len(parts) < 2 or parts[1] != "确认":
                 yield event.plain_result(
-                    f"此操作会删除本群所有玩家及其道具、状态、积分历史，不可撤销。\n"
+                    f"此操作会删除本群所有玩家及其道具、状态、积分历史、赠送、抽奖数据及祈愿队伍和名额，不可撤销。\n"
                     f"确认请发送：天梯榜管理 清空 确认"
                 )
                 return

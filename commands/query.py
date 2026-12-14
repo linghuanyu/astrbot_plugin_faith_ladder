@@ -4,7 +4,7 @@
 装饰器注册在 main.py 上，本模块只提供实现体（见 commands/__init__.py 的约定）。
 宿主类需具备：config / db_manager / ladder_service / permission_service /
 cooldown_manager，以及 main.py 中的 _get_group_id / _get_args / _check_perm /
-_get_at_user_id / _resolve_name_from_card /
+_get_at_user_id / _resolve_player_by_at /
 _resolve_target_or_self / _resolve_self_player / _send_forward_text。
 """
 
@@ -53,20 +53,11 @@ class QueryCommandsMixin:
             # 诸神/管理员：处理 @ 或玩家名参数
             at_user_id = await self._get_at_user_id(event)
             if at_user_id:
-                # @ 查询：从名片识别玩家
-                try:
-                    member_info = await event.bot.get_group_member_info(
-                        group_id=int(group_id), user_id=int(at_user_id)
-                    )
-                    card = member_info.get("card") or member_info.get("nickname") or ""
-                    if card:
-                        target_name = await self._resolve_name_from_card(card, group_id)
-                    if not target_name:
-                        yield event.plain_result("无法从该用户的名片识别到玩家。")
-                        return
-                except Exception:
-                    yield event.plain_result("获取用户信息失败。")
+                target, error = await self._resolve_player_by_at(group_id, at_user_id, event)
+                if not target:
+                    yield event.plain_result(error or "无法从该用户的名片识别到玩家。")
                     return
+                target_name = target.player_name
             else:
                 # 解析玩家名参数
                 args_str = args.strip() if args else ""

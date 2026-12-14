@@ -272,8 +272,8 @@ class TestDrawCommands:
     async def test_record_by_at(self, ctx):
         """@ 目标先认 QQ 绑定：@222（Bob）查到 Bob 自己的记录。"""
         db, svc, host, player, _ = ctx
-        await db.update_faith_points("g1", "u2", 10000, "test", "seed")
-        host.player = await db.get_player("g1", "u2")
+        await db.update_faith_points("g1", "222", 10000, "test", "seed")
+        host.player = await db.get_player("g1", "222")
         draw = await _collect(
             host._lottery_draw_impl(_Event("道具抽奖", message_id="m1"))
         )
@@ -649,5 +649,5 @@ class TestResetRateCommand:
                 _Event("重置抽奖概率 确认", group="")
             )
         )
-        assert replies and "仅支持群聊" in replies[0]
+        assert replies == []  # 无群号事件必须静默
         assert await db.get_lottery_group_invested("g1") == 12_500

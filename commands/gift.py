@@ -8,7 +8,7 @@ AstrBot 只扫描插件类自身的方法来注册指令，装饰器放进 mixin
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from astrbot.api.event import AstrMessageEvent
@@ -79,11 +79,6 @@ class GiftCommandsMixin:
         receiver_player = await self.db_manager.get_player_by_name(group_id, receiver_name)
         if not receiver_player:
             yield event.plain_result(f"在本宇宙未寻找到（{receiver_name}）")
-            return
-
-        # 检查接收方是否已有待处理的赠送（以 DB 为准，顺带完成超时退款）
-        if await self._get_valid_pending_gift(group_id, str(receiver_player.player_id)):
-            yield event.plain_result(f"{receiver_name} 有未处理的赠送，请先接受或拒绝后再发起新的赠送。")
             return
 
         blocked, cd_msg = self._player_cooldown_block(
@@ -171,58 +166,7 @@ class GiftCommandsMixin:
                 return
             receiver_id = str(receiver_player.player_id)
 
-        # 检查今日接受道具次数（可配置上限，0 为不限制）。诸神代收不受此上限约束。
-        if not is_god:
-            daily_limit = self._cfg("gift_daily_accept_limit")
-            if daily_limit > 0:
-                accept_count = await self.db_manager.count_gift_accepts_today(group_id, receiver_id)
-                if accept_count >= daily_limit:
-                    yield event.plain_result(f"今日接受道具次数已达上限（{daily_limit} 次/天）。")
-                    return
-
-        gift = await self._get_valid_pending_gift(group_id, receiver_id)
-        if not gift:
-            yield event.plain_result("没有待接受的赠送（或赠送已超时退回）。")
-            return
-
-        # 先认领（删除记录）再发放：并发下只有一方能删到，避免同一笔赠送被发放两次
-        if not await self.db_manager.delete_pending_gift(group_id, receiver_id):
-            yield event.plain_result("没有待接受的赠送（或赠送已被处理）。")
-            return
-
-        from astrbot_plugin_faith_ladder.item_utils import format_item_display
-        success, msg = await self.ladder_service.receive_item(
-            gift["group_id"], gift["receiver_id"], gift["receiver_name"],
-            gift["item_name"], gift["quantity"], grade=gift.get("grade"),
-            capped=True,
-        )
-
-        if not success:
-            # 认领之后才判定容量：放不下必须原样退回发送方，否则这件道具
-            # 既不在接收方手里、也不在发送方手里（pending 记录已被删掉）。
-            # 退回走不带 capped 的路径（退回永远不受容量限制）。
-            await self.ladder_service.receive_item(
-                gift["group_id"], gift["sender_id"], gift["sender_name"],
-                gift["item_name"], gift["quantity"], grade=gift.get("grade")
-            )
-            display = format_item_display(gift["item_name"], gift.get("grade"), gift["quantity"])
-            yield event.plain_result(
-                f"接受失败：{msg}。\n{display} 已退回 {gift['sender_name']}。"
-            )
-            return
-
-        # 记录今日已接受道具（用于计数）。诸神不受上限约束，也不占用接收方的配额。
-        # 放在发放成功之后：容量满导致的失败不该消耗当日次数。
-        if not is_god:
-            if not await self.db_manager.record_gift_accept(group_id, receiver_id):
-                logger.warning(
-                    f"[Gift] 接受计数写入失败: group={group_id} receiver={receiver_id}"
-                )
-
-        display = format_item_display(gift["item_name"], gift.get("grade"), gift["quantity"])
-        yield event.plain_result(
-            f"已接受 {gift['sender_name']} 赠送的 {display}"
-        )
+        yield event.plain_result(await self._settle_gift(group_id, receiver_id, 'accept', is_god))
 
     async def _reject_gift_impl(self, event: "AstrMessageEvent"):
         """接收方拒绝赠送，无需参数。（注册在 main.py）"""
@@ -271,61 +215,19 @@ class GiftCommandsMixin:
                 return
             receiver_id = str(receiver_player.player_id)
 
-        gift = await self._get_valid_pending_gift(group_id, receiver_id)
-        if not gift:
-            yield event.plain_result("没有待拒绝的赠送（或赠送已超时退回）。")
-            return
+        yield event.plain_result(await self._settle_gift(group_id, receiver_id, 'reject', is_god))
 
-        # 先认领（删除记录）再退回：并发下只有一方能删到，避免重复退款
-        if not await self.db_manager.delete_pending_gift(group_id, receiver_id):
-            yield event.plain_result("没有待拒绝的赠送（或赠送已被处理）。")
-            return
-
-        from astrbot_plugin_faith_ladder.item_utils import format_item_display
-        # 退回赠送方道具
-        await self.ladder_service.receive_item(
-            gift["group_id"], gift["sender_id"], gift["sender_name"],
-            gift["item_name"], gift["quantity"], grade=gift.get("grade")
-        )
-
-        display = format_item_display(gift["item_name"], gift.get("grade"), gift["quantity"])
-        yield event.plain_result(
-            f"已拒绝 {gift['sender_name']} 的赠送，{display} 已退回"
-        )
-
-    async def _get_valid_pending_gift(self, group_id: str, receiver_id: str,
-                                       max_age_seconds: int = 240) -> Optional[dict]:
-        """获取有效的待处理赠送（未超时）。超时则自动退回发送方并返回 None。"""
-
-        # 从 DB 获取（含 created_at）
-        db_gift = await self.db_manager.get_pending_gift(group_id, receiver_id)
-        if not db_gift:
-            return None
-
-        # 检查超时
-        from datetime import datetime, timezone
-        created_at = datetime.strptime(db_gift["created_at"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
-        if (datetime.now(timezone.utc) - created_at).total_seconds() > max_age_seconds:
-            # 超时：先认领（删除记录）再退款，避免与调度器清理并发时重复退款
-            if not await self.db_manager.delete_pending_gift(group_id, receiver_id):
-                return None
-            items = db_gift["items"]
-            await self.ladder_service.receive_item(
-                group_id, db_gift["sender_id"], db_gift["sender_name"],
-                items["item_name"], items["quantity"], grade=items.get("grade")
+    async def _settle_gift(self, group_id, receiver_id, action, is_god):
+        try:
+            gift = await self.db_manager.get_pending_gift(group_id, receiver_id)
+            if not gift:
+                verb = '接受' if action == 'accept' else '拒绝'
+                return f'没有待{verb}的赠送（或赠送已超时退回）。'
+            _, message = await self.ladder_service.gifts.settle(
+                group_id, receiver_id, gift['gift_id'], action,
+                is_god=is_god, daily_limit=self._cfg('gift_daily_accept_limit'),
             )
-            logger.info(f"[Gift] 赠送超时自动退回：{db_gift['sender_name']} -> {db_gift['receiver_name']}")
-            return None
-
-        # 未超时，构造 gift 并缓存到内存
-        gift = {
-            "group_id": group_id,
-            "sender_id": db_gift["sender_id"],
-            "sender_name": db_gift["sender_name"],
-            "receiver_id": receiver_id,
-            "receiver_name": db_gift["receiver_name"],
-            "item_name": db_gift["items"]["item_name"],
-            "grade": db_gift["items"].get("grade"),
-            "quantity": db_gift["items"]["quantity"],
-        }
-        return gift
+            return message
+        except Exception:
+            logger.exception('[Gift] 赠送结算失败')
+            return '赠送结算失败，请稍后重试。'

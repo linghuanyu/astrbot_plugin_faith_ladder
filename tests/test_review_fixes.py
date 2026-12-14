@@ -141,6 +141,10 @@ class TestPlayerDeletionCascade:
             "g1", "u1", "u2", "Bob", "Alice", '{"item_name": "铁剑", "grade": null, "quantity": 1}'
         )
 
+        assert await db.delete_player("g1", "u1") is False
+        gift = await db.get_pending_gift("g1", "u1")
+        assert gift and await db.has_prayer_hit_today("g1", "u1")
+        assert await db.delete_pending_gift("g1", "u1", gift["gift_id"])
         assert await db.delete_player("g1", "u1") is True
 
         assert await db.has_prayer_hit_today("g1", "u1") is False
@@ -804,7 +808,7 @@ class TestRebindQQ:
         await db.upsert_player("g1", "u1", "Alice")
         ok, _, old = await db.rebind_player_qq("g1", "u1", "999")
         assert ok is True
-        player = await db.get_player("g1", "u1")
+        player = await db.get_player("g1", "999")
         assert player.qq_id == "999"
 
 
