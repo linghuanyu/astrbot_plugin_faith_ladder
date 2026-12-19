@@ -9,7 +9,7 @@
 
 import contextlib
 
-from astrbot_plugin_faith_ladder.messages import GOD_PRAISE
+from astrbot_plugin_faith_ladder.messages import GOD_PRAISE, STATUS_BLOCKED_MSG
 from astrbot_plugin_faith_ladder.models import VALID_FAITHS
 
 GROUP = "100"
@@ -80,6 +80,16 @@ async def _add_god(plugin, faith=None, qq=GOD):
     await plugin.db_manager.add_to_whitelist("user", qq, ADMIN, faith=faith)
 
 
+async def _add_bound_player(plugin, qq, specific_faith="诞育", name="甲"):
+    """建一个绑定到指定 QQ 的玩家记录，返回绑定后的 Player。"""
+    db = plugin.db_manager
+    await db.upsert_player(GROUP, f"name:{name}", name)
+    await db.set_player_specific_faith(GROUP, f"name:{name}", specific_faith)
+    await db.set_player_qq(GROUP, f"name:{name}", qq)
+    await db.commit()
+    return await db.get_player_by_qq(GROUP, qq)
+
+
 async def _count_daily_hits(plugin):
     async with plugin.db_manager._db.execute("SELECT COUNT(*) FROM prayer_daily_hits") as cur:
         return (await cur.fetchone())[0]
@@ -136,6 +146,70 @@ class TestGodPraise:
             await _pray(p, _Event(GOD, PRAYER_诞育))
 
             assert await _count_daily_hits(p) == 0
+
+
+class TestBoundGodPrayer:
+    """白名单 QQ 即使绑定了玩家，也只走诸神路径，不再回落到玩家祷词结算。"""
+
+    async def test_bound_god_praying_own_faith_is_praised(self, stubbed_astrbot):
+        async with _plugin(prayer_score_enabled=True) as p:
+            await _add_god(p, faith="诞育")
+            before = await _add_bound_player(p, GOD, specific_faith="诞育")
+
+            replies, event = await _pray(p, _Event(GOD, PRAYER_诞育))
+
+            assert replies == [GOD_PRAISE.format(faith="诞育")]
+            assert event.stopped is True
+            assert await _count_daily_hits(p) == 0
+            after = await p.db_manager.get_player_by_qq(GROUP, GOD)
+            assert (after.ladder_score, after.pilgrimage_score) == (
+                before.ladder_score, before.pilgrimage_score
+            )
+
+    async def test_bound_god_praying_other_faith_does_not_fall_back_to_player(self, stubbed_astrbot):
+        """回归：白名单 QQ 念其他信仰的祷词，即使绑定了玩家也不能按玩家结算。"""
+        async with _plugin(prayer_score_enabled=True) as p:
+            await _add_god(p, faith="诞育")
+            before = await _add_bound_player(p, GOD, specific_faith="湮灭")
+
+            replies, event = await _pray(p, _Event(GOD, PRAYER_湮灭))
+
+            assert replies == []
+            assert event.stopped is False
+            assert await _count_daily_hits(p) == 0
+            after = await p.db_manager.get_player_by_qq(GROUP, GOD)
+            assert (after.ladder_score, after.pilgrimage_score) == (
+                before.ladder_score, before.pilgrimage_score
+            )
+
+    async def test_bound_god_without_faith_does_not_fall_back_to_player(self, stubbed_astrbot):
+        """白名单未配置信仰时，绑定玩家的白名单 QQ 同样不应触发玩家祷词。"""
+        async with _plugin(prayer_score_enabled=True) as p:
+            await _add_god(p, faith=None)
+            before = await _add_bound_player(p, GOD, specific_faith="诞育")
+
+            replies, event = await _pray(p, _Event(GOD, PRAYER_诞育))
+
+            assert replies == []
+            assert event.stopped is False
+            assert await _count_daily_hits(p) == 0
+            after = await p.db_manager.get_player_by_qq(GROUP, GOD)
+            assert (after.ladder_score, after.pilgrimage_score) == (
+                before.ladder_score, before.pilgrimage_score
+            )
+
+    async def test_bound_god_status_block_still_precedes_praise(self, stubbed_astrbot):
+        """闸门状态阻断在 8.6 之前（既有口径）：绑定玩家的阻断=祷词会先拦下赞美。"""
+        async with _plugin() as p:
+            await _add_god(p, faith="诞育")
+            player = await _add_bound_player(p, GOD, specific_faith="诞育")
+            await p.db_manager.add_status(GROUP, player.player_id, "沉默", 1, "prayer")
+            await p.db_manager.commit()
+
+            replies, event = await _pray(p, _Event(GOD, PRAYER_诞育))
+
+            assert replies == [STATUS_BLOCKED_MSG.format(status="沉默", action="祷词")]
+            assert event.stopped is False
 
 
 class TestGateAppliesToGods:

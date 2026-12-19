@@ -76,7 +76,7 @@ except ImportError as e:
     "astrbot_plugin_faith_ladder",
     "custom",
     "双积分排名插件，登神之路+觐见之梯双榜展示，支持弃誓/立誓系统、批量录入、道具储物空间与赠送（手续费）、全群累计抽奖概率与诸神管理、祈愿试炼组队、QQ群管指令，文案取《诸神愚戏》原文用词，适用于社群活动积分管理。仅支持群聊使用。",
-    "4.1.7"
+    "4.1.8"
 )
 class FaithLadderPlugin(
     ScoreboardCommandsMixin,

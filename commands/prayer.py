@@ -96,18 +96,20 @@ class PrayerCommandsMixin:
         # 8.6 诸神（诸神列表成员）发送命中**自己信仰**的祷词：只回一句赞美。
         #
         # 位置：放在闸门之后（群访问控制/功能开关/状态阻断对诸神同样生效），
-        # 放在身份解析之前——诸神按约定不是玩家（与玩家是不同的 QQ），走到第 9 步
-        # 只会因为查不到玩家记录而被静默丢弃，这里顺带省下那次解析。
+        # 放在身份解析之前。
         # 口径：严格只认诸神列表（超管与群角色都不算），且只认自己的信仰——
         # 无信仰不触发，祈祷别的信仰也不触发。不计分、不写今日记录、不限次数
         # （与玩家「每天一次」无关；玩家流程一个字都没动）。
+        # 白名单成员无论是否绑定玩家，都只按诸神路径处理：命中自己信仰才赞美，
+        # 其余静默返回，绝不落到下面的玩家祷词路径（否则绑定玩家后念其他信仰
+        # 的祷词会被按玩家结算）。
         sender_id = str(event.get_sender_id())
         if await self.db_manager.is_whitelisted(sender_id):
             god_faith = await self._get_god_faith(sender_id)
             if god_faith and god_faith == matched_faith:
                 yield event.plain_result(GOD_PRAISE.format(faith=god_faith))
                 event.stop_event()
-                return
+            return
 
         # 9. 现在才解析玩家身份（昂贵操作，仅对潜在祷词消息执行）
         player = await self._resolve_self_player(event)
