@@ -16,6 +16,20 @@ if _parent_dir not in sys.path:
 if str(_plugin_dir) not in sys.path:
     sys.path.insert(1, str(_plugin_dir))
 
+# AstrBot 4.30 起插件以 ``data.plugins.<目录名>`` 命名加载，而本插件包内导入走
+# ``astrbot_plugin_faith_ladder``（见上面的 sys.path 注入）。热更新时框架只清理
+# ``data.plugins.*`` 下的模块，旧版本的同名包仍留在 sys.modules 中，新 main 会导入到
+# 旧子模块（例如旧 WishService 缺少新 main 用到的方法，更新直接失败）。在导入包内
+# 模块前清掉旧别名缓存，保证每次加载都从磁盘读取当前版本的子模块；测试直接按
+# ``astrbot_plugin_faith_ladder.main`` 导入时不需要清自己。
+if __name__ != "astrbot_plugin_faith_ladder.main":
+    for _mod_name in list(sys.modules):
+        if (
+            _mod_name == "astrbot_plugin_faith_ladder"
+            or _mod_name.startswith("astrbot_plugin_faith_ladder.")
+        ):
+            del sys.modules[_mod_name]
+
 from astrbot.api.event import filter, AstrMessageEvent
 from astrbot.api.star import Context, Star, register
 from astrbot.api import logger

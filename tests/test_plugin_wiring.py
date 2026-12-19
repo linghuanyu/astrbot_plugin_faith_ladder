@@ -881,6 +881,57 @@ class TestGroupUmoResolution:
 
 
 
+def test_framework_update_purges_stale_alias_modules(stubbed_astrbot):
+    """AstrBot 4.30 热更新会保留旧 ``astrbot_plugin_faith_ladder`` 别名模块。
+
+    框架按 ``data.plugins.<目录>.main`` 加载，而本插件内部按包名别名导入；框架
+    cleanup 只清 ``data.plugins.*``。新 main 必须先清掉旧别名，否则会 Import 到
+    旧版子模块（线上表现：新 main 调用旧 WishService 不存在的方法，更新失败）。
+    """
+    import importlib.util
+
+    root = Path(__file__).resolve().parent.parent
+    saved_alias = {
+        k: v for k, v in list(sys.modules.items())
+        if k == "astrbot_plugin_faith_ladder" or k.startswith("astrbot_plugin_faith_ladder.")
+    }
+    saved_data = {
+        k: v for k, v in list(sys.modules.items())
+        if k == "data" or k.startswith("data.")
+    }
+    for k in list(saved_alias):
+        del sys.modules[k]
+    for k in list(saved_data):
+        del sys.modules[k]
+    try:
+        stale_pkg = types.ModuleType("astrbot_plugin_faith_ladder")
+        stale_pkg.__path__ = [str(root)]
+        sys.modules["astrbot_plugin_faith_ladder"] = stale_pkg
+        stale_sub = types.ModuleType("astrbot_plugin_faith_ladder.wish_service")
+        stale_sub.STALE = True
+        sys.modules["astrbot_plugin_faith_ladder.wish_service"] = stale_sub
+        for name in ("data", "data.plugins", "data.plugins.astrbot_plugin_faith_ladder"):
+            mod = types.ModuleType(name)
+            mod.__path__ = [str(root)]
+            sys.modules[name] = mod
+
+        fullname = "data.plugins.astrbot_plugin_faith_ladder.main"
+        spec = importlib.util.spec_from_file_location(fullname, str(root / "main.py"))
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[fullname] = module
+        spec.loader.exec_module(module)
+
+        fresh = sys.modules.get("astrbot_plugin_faith_ladder.wish_service")
+        assert fresh is not None and not hasattr(fresh, "STALE")
+        assert hasattr(fresh.WishService, "drop_absent_member")
+    finally:
+        for k in list(sys.modules):
+            if k in ("data",) or k.startswith("data.") or k == "astrbot_plugin_faith_ladder" or k.startswith("astrbot_plugin_faith_ladder."):
+                del sys.modules[k]
+        sys.modules.update(saved_alias)
+        sys.modules.update(saved_data)
+
+
 def test_no_legacy_session_string_in_production():
     """静态守卫：生产代码不得再手工拼 `group:<群号>`（v4 会直接报错）。"""
     root = Path(__file__).resolve().parent.parent

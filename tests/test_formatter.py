@@ -98,6 +98,7 @@ class TestFormatPlayerCard:
         result = format_player_card(player)
         assert "姓名: TestPlayer" in result
         assert "职业: 未设定" in result
+        assert "称号：（无）" in result.splitlines()
         assert "信仰：未设定" in result
         assert "登神之路: 0" in result
         assert "觐见之梯:  0" in result

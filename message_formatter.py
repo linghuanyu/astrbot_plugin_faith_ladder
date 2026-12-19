@@ -128,7 +128,9 @@ def format_player_card(
 
     lines = [
         f"═══ 玩家档案 ═══",
-        f"姓名: {player.player_name}{oathbreaker_str}",        f"职业: {class_str}",
+        f"姓名: {player.player_name}{oathbreaker_str}",        
+        f"职业: {class_str}",
+        f"称号：（无）",  # 这里待定 后续用占位符替换（空）
         f"{faith_line}",
         f"信仰点: {player.faith_points}",
         f"登神之路: {player.ladder_score}（{ladder_rank_str}）",
