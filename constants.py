@@ -20,6 +20,9 @@ LEADERBOARD_CACHE_TTL = 120
 
 LADDER_COOLDOWN_SECONDS = 600   # 天梯榜/觐见榜/批量录入/立誓/弃誓
 
+# 紧凑格式「批量录入」两段式的待确认有效期（秒）：预览不写库，确认后才结算。
+BATCH_CONFIRM_TIMEOUT_SECONDS = 300
+
 # 玩家指令冷却分两档：
 # - 600 档（查询/储物/信仰注册/帮助/抽奖记录）由 player_cooldown_seconds 配置控制，
 #   代码强制最低 600；

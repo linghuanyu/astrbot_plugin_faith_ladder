@@ -254,3 +254,273 @@ class TestBatchScoreDB:
         assert alice.ladder_score == 1010
         assert alice.faith_points == 0
         assert any("信仰点不足" in line for line in details)
+
+
+class TestCompactBatchParsing:
+    """紧凑格式：逐行「玩家名 [道具...] 天梯分 觐见分 [信仰点N]」。"""
+
+    SAMPLE_TEXT = (
+        "玩家1 道具1 16 2 信仰点100 \n"
+        "玩家2 道具2 18 2\n"
+        "玩家3  14 2 信仰点-20"
+    )
+
+    @pytest.fixture
+    def service(self):
+        return LadderService.__new__(LadderService)
+
+    def _parse(self, service, text):
+        converted, conv_err = service.convert_compact_batch_text(text)
+        assert conv_err is None, conv_err
+        assert converted is not None
+        results, err = service.parse_batch_scores(converted)
+        assert err is None, err
+        return results, converted
+
+    def test_user_sample_converts_and_parses(self, service):
+        results, converted = self._parse(service, self.SAMPLE_TEXT)
+        assert len(results) == 3
+        assert [r["name"] for r in results] == ["玩家1", "玩家2", "玩家3"]
+        assert results[0]["ladder_delta"] == 16
+        assert results[0]["pilgrimage_delta"] == 2
+        assert results[0]["faith_delta"] == 100
+        assert results[0]["items"] == ["道具1"]
+        assert results[1]["items"] == ["道具2"]
+        assert results[1]["faith_delta"] == 0
+        assert results[2]["items"] == []
+        assert results[2]["faith_delta"] == -20
+        assert converted.splitlines() == [
+            "【玩家：玩家1】【获得道具：道具1】【登神之路+16】【觐见之梯+2】【信仰点+100】",
+            "【玩家：玩家2】【获得道具：道具2】【登神之路+18】【觐见之梯+2】",
+            "【玩家：玩家3】【登神之路+14】【觐见之梯+2】【信仰点-20】",
+        ]
+
+    def test_single_line_conversion_output(self, service):
+        converted, err = service.convert_compact_batch_text("玩家1 道具1 16 2 信仰点100")
+        assert err is None
+        assert converted == (
+            "【玩家：玩家1】【获得道具：道具1】【登神之路+16】【觐见之梯+2】【信仰点+100】"
+        )
+
+    @pytest.mark.parametrize("faith_token,expected", [
+        ("信仰点100", 100),
+        ("信仰点+100", 100),
+        ("信仰点-20", -20),
+        ("信仰点 100", 100),
+        ("信仰点 -20", -20),
+        ("信仰点１００", 100),
+        ("信仰点＋１００", 100),
+        ("信仰点－20", -20),
+        ("信仰点:100", 100),
+    ])
+    def test_faith_token_variants(self, service, faith_token, expected):
+        results, _ = self._parse(service, f"甲 铁剑 16 2 {faith_token}")
+        assert results[0]["faith_delta"] == expected
+        assert results[0]["ladder_delta"] == 16
+
+    def test_faith_zero_produces_no_tag(self, service):
+        converted, err = service.convert_compact_batch_text("甲 道具1 16 2 信仰点0")
+        assert err is None
+        assert "信仰点" not in converted
+        assert converted == "【玩家：甲】【获得道具：道具1】【登神之路+16】【觐见之梯+2】"
+
+    def test_faith_token_can_be_in_the_middle(self, service):
+        results, converted = self._parse(service, "甲 信仰点100 道具1 16 2")
+        assert results[0]["faith_delta"] == 100
+        assert results[0]["items"] == ["道具1"]
+        assert "【信仰点+100】" in converted
+
+    def test_faith_only_line(self, service):
+        results, converted = self._parse(service, "甲  0 0 信仰点100")
+        assert results[0]["ladder_delta"] == 0
+        assert results[0]["pilgrimage_delta"] == 0
+        assert results[0]["faith_delta"] == 100
+        assert results[0]["items"] == []
+        assert "【信仰点+100】" in converted
+
+    def test_omitted_item_with_faith(self, service):
+        results, _ = self._parse(service, "甲  14 2 信仰点-20")
+        assert results[0]["items"] == []
+        assert results[0]["ladder_delta"] == 14
+        assert results[0]["pilgrimage_delta"] == 2
+        assert results[0]["faith_delta"] == -20
+
+    def test_item_grade_and_quantity(self, service):
+        results, _ = self._parse(service, "甲 共生噬刃（C级）*3 16 2")
+        assert results[0]["items"] == ["共生噬刃（C级）"] * 3
+
+    def test_item_quantity_before_grade(self, service):
+        results, _ = self._parse(service, "甲 测试*10（b） 16 2")
+        assert results[0]["items"] == ["测试（b）"] * 10
+
+    def test_space_separated_multiple_items(self, service):
+        results, _ = self._parse(service, "甲 铁剑 生命药水 16 2")
+        assert results[0]["items"] == ["铁剑", "生命药水"]
+
+    def test_no_item_marker_wu(self, service):
+        results, _ = self._parse(service, "甲 无 16 2")
+        assert results[0]["items"] == []
+
+    def test_negative_and_fullwidth_scores(self, service):
+        results, _ = self._parse(service, "甲 铁剑 -3 ＋2\n乙 铁剑 －16 ２")
+        assert results[0]["ladder_delta"] == -3
+        assert results[0]["pilgrimage_delta"] == 2
+        assert results[1]["ladder_delta"] == -16
+        assert results[1]["pilgrimage_delta"] == 2
+
+    def test_bracket_name_is_unwrapped(self, service):
+        results, converted = self._parse(service, "【吃鱼】 铁剑 16 2")
+        assert results[0]["name"] == "吃鱼"
+        assert converted.startswith("【玩家：吃鱼】")
+
+    def test_blank_lines_are_ignored(self, service):
+        results, _ = self._parse(service, "\n甲 铁剑 16 2\n\n乙 铁剑 18 2\n")
+        assert [r["name"] for r in results] == ["甲", "乙"]
+
+    def test_empty_text_returns_none(self, service):
+        assert service.convert_compact_batch_text("") == (None, None)
+        assert service.convert_compact_batch_text("\n\n") == (None, None)
+
+    def test_all_noop_lines_yield_parse_error(self, service):
+        converted, err = service.convert_compact_batch_text("甲  0 0")
+        assert err is None
+        results, parse_err = service.parse_batch_scores(converted)
+        assert results == []
+        assert parse_err is not None
+
+    def test_too_few_fields_reports_line_number(self, service):
+        converted, err = service.convert_compact_batch_text("张三 铁剑")
+        assert converted is None
+        assert "第 1 行" in err
+        assert "至少需要" in err
+
+    def test_non_integer_score_reports_line_number(self, service):
+        converted, err = service.convert_compact_batch_text(
+            "甲 铁剑 16 2\n乙 铁剑 16 abc\n"
+        )
+        assert converted is None
+        assert "第 2 行" in err
+        assert "必须是整数" in err
+
+    def test_physical_line_numbers_include_blank_lines(self, service):
+        converted, err = service.convert_compact_batch_text("甲 铁剑 16 2\n\n乙 铁剑 16\n")
+        assert converted is None
+        assert "第 3 行" in err
+
+    def test_numeric_item_token_is_rejected(self, service):
+        converted, err = service.convert_compact_batch_text("甲 铁剑 2 16 2")
+        assert converted is None
+        assert "第 1 行" in err
+        assert "纯数字" in err
+        assert "铁剑*2" in err
+        assert "信仰点100" in err
+
+    def test_bare_fifth_number_is_rejected_with_faith_hint(self, service):
+        converted, err = service.convert_compact_batch_text("甲 道具1 16 2 100")
+        assert converted is None
+        assert "第 1 行" in err
+        assert "信仰点100" in err
+
+    @pytest.mark.parametrize("line,fragment", [
+        ("甲 铁剑 16 2 信仰点100 信仰点-20", "只能写一个"),
+        ("甲 铁剑 16 2 信仰点+abc", "信仰点写法不对"),
+        ("甲 铁剑 16 2 信仰点+12.5", "信仰点写法不对"),
+        ("甲 铁剑 16 2 信仰点", "信仰点写法不对"),
+        ("甲 铁剑 16 2 信仰点 abc", "信仰点写法不对"),
+    ])
+    def test_malformed_faith_tokens(self, service, line, fragment):
+        converted, err = service.convert_compact_batch_text(line)
+        assert converted is None
+        assert "第 1 行" in err
+        assert fragment in err
+
+    def test_block_delimiters_in_name_and_item_are_rejected(self, service):
+        for line in (
+            "张三】【玩家：李四 16 2",
+            "张三 铁剑】【玩家：李四 16 2",
+            "张三 玩家：李四 16 2",
+            "张,三 铁剑 16 2",
+        ):
+            converted, err = service.convert_compact_batch_text(line)
+            assert converted is None, line
+            assert "第 1 行" in err, line
+
+
+class TestCompactBatchDB:
+    """紧凑格式转换后的结果走真实 DB 落库。"""
+
+    @pytest.fixture
+    async def service(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = DatabaseManager(Path(tmpdir))
+            await db.initialize()
+            svc = LadderService(db)
+            yield svc
+            await db.close()
+
+    @pytest.mark.asyncio
+    async def test_compact_batch_add_scores_and_faith(self, service):
+        await service.db.upsert_player("g1", "u1", "玩家1")
+        await service.db.upsert_player("g1", "u2", "玩家2")
+        await service.db.upsert_player("g1", "u3", "玩家3")
+        p3 = await service.db.get_player_by_name("g1", "玩家3")
+        status, _ = await service.db.update_faith_points(
+            "g1", p3.player_id, 50, "op1", "seed"
+        )
+        assert status == "ok"
+
+        converted, conv_err = service.convert_compact_batch_text(
+            "玩家1 道具1 16 2 信仰点100\n"
+            "玩家2 道具2 18 2\n"
+            "玩家3  14 2 信仰点-20"
+        )
+        assert conv_err is None
+        parsed, parse_err = service.parse_batch_scores(converted)
+        assert parse_err is None
+
+        success_count, details, skipped = await service.batch_add_scores("g1", parsed, "op1")
+        assert success_count == 3
+        assert skipped == []
+
+        p1 = await service.db.get_player_by_name("g1", "玩家1")
+        p2 = await service.db.get_player_by_name("g1", "玩家2")
+        p3 = await service.db.get_player_by_name("g1", "玩家3")
+        assert p1.ladder_score == 1016 and p1.pilgrimage_score == 102
+        assert p2.ladder_score == 1018 and p2.pilgrimage_score == 102
+        assert p3.ladder_score == 1014 and p3.pilgrimage_score == 102
+        assert p1.faith_points == 100
+        assert p2.faith_points == 0
+        assert p3.faith_points == 30
+
+        assert [i["item_name"] for i in await service.db.get_player_items("g1", "u1")] == ["道具1"]
+        assert [i["item_name"] for i in await service.db.get_player_items("g1", "u2")] == ["道具2"]
+        assert await service.db.get_player_items("g1", "u3") == []
+        assert any("信仰点+100" in line for line in details)
+        assert any("信仰点-20" in line for line in details)
+
+    @pytest.mark.asyncio
+    async def test_compact_negative_faith_insufficient(self, service):
+        await service.db.upsert_player("g1", "u1", "Alice")
+        converted, err = service.convert_compact_batch_text("Alice 铁剑 10 0 信仰点-50")
+        assert err is None
+        parsed, parse_err = service.parse_batch_scores(converted)
+        assert parse_err is None
+        success_count, details, skipped = await service.batch_add_scores("g1", parsed, "op1")
+        assert success_count == 1 and skipped == []
+        alice = await service.db.get_player_by_name("g1", "Alice")
+        assert alice.ladder_score == 1010
+        assert alice.faith_points == 0
+        assert any("信仰点不足" in line for line in details)
+
+    @pytest.mark.asyncio
+    async def test_compact_missing_player_is_skipped(self, service):
+        await service.db.upsert_player("g1", "u1", "Alice")
+        converted, err = service.convert_compact_batch_text(
+            "Alice 铁剑 10 5\nMissing 铁剑 20 3"
+        )
+        assert err is None
+        parsed, parse_err = service.parse_batch_scores(converted)
+        assert parse_err is None
+        success_count, details, skipped = await service.batch_add_scores("g1", parsed, "op1")
+        assert success_count == 1
+        assert skipped == ["Missing"]

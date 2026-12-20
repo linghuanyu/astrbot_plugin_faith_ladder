@@ -555,6 +555,160 @@ class LadderService:
 
     # === 批量录入 ===
 
+    # 紧凑格式：每行一个玩家
+    #   玩家名 [道具...] 天梯分 觐见分 [信仰点N]
+    # 规则见 convert_compact_batch_text 的 docstring。
+    _COMPACT_FAITH_LABEL = "信仰点"
+    _COMPACT_NAME_DELIMS = "【】，,：:"
+
+    @staticmethod
+    def _parse_compact_int(token: str) -> Optional[int]:
+        """紧凑格式的整数 token（天梯分/觐见分/数量猜测）；不合法返回 None。
+
+        只对数字 token 做 NFKC 折叠（全角符号/数字），玩家名与道具名绝不折叠。
+        """
+        folded = to_halfwidth(token)
+        if not re.fullmatch(r'[+-]?\d+', folded):
+            return None
+        try:
+            return int(folded)
+        except ValueError:
+            return None
+
+    def convert_compact_batch_text(self, text: str) -> Tuple[Optional[str], Optional[str]]:
+        """把逐行紧凑格式转成标准【玩家：…】块文本；有坏行则整批报错。
+
+        紧凑格式（每行一个玩家）：
+            玩家名 [道具...] 天梯分 觐见分 [信仰点N]
+        示例：
+            玩家1 道具1 16 2 信仰点100
+            玩家2 道具2 18 2
+            玩家3  14 2 信仰点-20
+        转换结果：
+            【玩家：玩家1】【获得道具：道具1】【登神之路+16】【觐见之梯+2】【信仰点+100】
+
+        规则：
+        - 天梯分/觐见分是增量（支持 +/- 与全角），必须写在剩余字段的最后两位。
+        - 信仰点必须带「信仰点」标签（信仰点100 / 信仰点+100 / 信仰点-20 /
+          信仰点 100；省略正号视为 +；信仰点0 不生成标签），可写在行内任意位置。
+        - 道具字段可留空/写「无」，沿用标准格式写法（等级、*N 数量、空格分隔多道具）；
+          纯数字 token 会拒绝（数量要写成 铁剑*2），避免被当成一件数字道具。
+        - 空行忽略；行号按传入文本的物理行计（含内部空行）。
+        - 返回 (标准格式文本, 错误)；没有任何非空行时返回 (None, None)。
+        """
+        # 只校验、不折叠玩家名/道具名：它们要按原文进库。删除/拆块分隔符也一律拒绝，
+        # 否则一个紧凑 token 拼进标准块后可能多切出一个「玩家：」块。
+        blocks = []
+        for lineno, raw_line in enumerate(text.splitlines(), 1):
+            line = raw_line.strip()
+            if not line:
+                continue
+            tokens = line.split()
+            if len(tokens) < 3:
+                return None, (
+                    f"第 {lineno} 行格式不正确：至少需要「玩家名 天梯分 觐见分」三项"
+                    "（道具可留空）。"
+                )
+
+            # 先摘出信仰点 token（单 token 或「信仰点 100」两 token）
+            faith_delta = 0
+            faith_seen = False
+            rest_tokens: List[str] = []
+            i = 1
+            while i < len(tokens):
+                folded = to_halfwidth(tokens[i])
+                if folded.startswith(self._COMPACT_FAITH_LABEL):
+                    rest = folded[len(self._COMPACT_FAITH_LABEL):]
+                    if rest == "":
+                        # 「信仰点 100」：标签与数字分两个 token
+                        if i + 1 < len(tokens):
+                            value = self._parse_compact_int(tokens[i + 1])
+                            if value is not None:
+                                if faith_seen:
+                                    return None, f"第 {lineno} 行格式不正确：信仰点只能写一个。"
+                                faith_seen = True
+                                faith_delta = value
+                                i += 2
+                                continue
+                        return None, (
+                            f"第 {lineno} 行格式不正确：信仰点写法不对，"
+                            "应写成「信仰点100」「信仰点+100」或「信仰点-20」。"
+                        )
+                    if rest[0] in "+-:" or rest[0].isdigit():
+                        # 「信仰点100 / 信仰点+100 / 信仰点-20 / 信仰点:100」
+                        match = re.fullmatch(r':?([+-]?)(\d+)', rest)
+                        if not match:
+                            return None, (
+                                f"第 {lineno} 行格式不正确：信仰点写法不对，"
+                                "应写成「信仰点100」「信仰点+100」或「信仰点-20」。"
+                            )
+                        if faith_seen:
+                            return None, f"第 {lineno} 行格式不正确：信仰点只能写一个。"
+                        faith_seen = True
+                        sign = -1 if match.group(1) == '-' else 1
+                        faith_delta = sign * int(match.group(2))
+                        i += 1
+                        continue
+                rest_tokens.append(tokens[i])
+                i += 1
+
+            # 玩家名：整个 token 被【…】包住时剥掉外层（与标准格式的【玩家：【吃鱼】】一致）
+            raw_name = tokens[0]
+            name = raw_name
+            if name.startswith('【') and name.endswith('】'):
+                name = name[1:-1]
+            if not name or any(ch in name for ch in self._COMPACT_NAME_DELIMS):
+                return None, (
+                    f"第 {lineno} 行格式不正确：玩家名不能为空或包含"
+                    "【】，,：: 等分隔符。"
+                )
+
+            remaining = [raw_name] + rest_tokens
+            if len(remaining) < 3:
+                return None, (
+                    f"第 {lineno} 行格式不正确：至少需要「玩家名 天梯分 觐见分」三项"
+                    "（道具可留空）。"
+                )
+            ladder_delta = self._parse_compact_int(remaining[-2])
+            pilgrimage_delta = self._parse_compact_int(remaining[-1])
+            if ladder_delta is None or pilgrimage_delta is None:
+                return None, (
+                    f"第 {lineno} 行格式不正确：天梯分、觐见分必须是整数"
+                    f"（当前：{remaining[-2]} {remaining[-1]}）。"
+                )
+
+            item_tokens = remaining[1:-2]
+            for tok in item_tokens:
+                if (
+                    '【' in tok
+                    or '】' in tok
+                    or re.search(r'玩家[：:]', tok)
+                ):
+                    return None, (
+                        f"第 {lineno} 行格式不正确：道具名不能包含【】或「玩家：」。"
+                    )
+                if self._parse_compact_int(tok) is not None:
+                    return None, (
+                        f"第 {lineno} 行格式不正确：道具字段不能是纯数字「{tok}」"
+                        "（数量请写成「铁剑*2」；要写信仰点请用「信仰点100」）。"
+                    )
+
+            item_text = " ".join(item_tokens)
+            block = f"【玩家：{name}】"
+            if item_text:
+                block += f"【获得道具：{item_text}】"
+            block += (
+                f"【登神之路{ladder_delta:+d}】"
+                f"【觐见之梯{pilgrimage_delta:+d}】"
+            )
+            if faith_delta:
+                block += f"【信仰点{faith_delta:+d}】"
+            blocks.append(block)
+
+        if not blocks:
+            return None, None
+        return "\n".join(blocks), None
+
     def parse_batch_scores(self, text: str) -> Tuple[List[Dict[str, Any]], Optional[str]]:
         """解析批量录入文本，提取玩家名、分数和道具。
 
