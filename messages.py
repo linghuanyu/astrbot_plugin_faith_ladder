@@ -74,6 +74,7 @@ CMD_NAMES = {
     "lottery_list": "抽奖列表",
     "lottery_decompose": "道具分解",
     "lottery_reset_rate": "重置抽奖概率",
+    "lottery_replace_pool": "抽奖录入",
     "grant_faith_points": "赐予信仰点",
     "deduct_faith_points": "扣除信仰点",
 }

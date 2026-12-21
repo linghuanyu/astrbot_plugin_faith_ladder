@@ -11,6 +11,7 @@ import os
 import random
 from collections import Counter
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -217,6 +218,188 @@ class LotteryService:
         self._pool_cache_key = key
         self._pool_cache = state
         return state
+
+    # ── 奖池写入（抽奖录入） ──
+
+    def _backup_dir(self):
+        return self.pool_path.parent / "backups"
+
+    def _backup_pool_file(self) -> Path:
+        """把当前奖池文件复制到 backups/，返回备份路径；失败抛 OSError。"""
+        backup_dir = self._backup_dir()
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        backup_path = backup_dir / f"lottery_pool_backup_{timestamp}.json"
+        suffix = 1
+        while backup_path.exists():
+            backup_path = backup_dir / f"lottery_pool_backup_{timestamp}_{suffix}.json"
+            suffix += 1
+        tmp = backup_path.with_name(backup_path.name + ".tmp")
+        tmp.write_bytes(self.pool_path.read_bytes())
+        os.replace(tmp, backup_path)
+        self._prune_pool_backups(backup_dir)
+        return backup_path
+
+    @staticmethod
+    def _prune_pool_backups(backup_dir: Path) -> None:
+        """只保留最新 LOTTERY_POOL_BACKUP_KEEP 份奖池备份。"""
+        keep = max(1, int(constants.LOTTERY_POOL_BACKUP_KEEP))
+        files = sorted(
+            backup_dir.glob("lottery_pool_backup_*.json"),
+            key=lambda p: (p.stat().st_mtime_ns, p.name),
+            reverse=True,
+        )
+        for old in files[keep:]:
+            try:
+                old.unlink()
+            except OSError as e:
+                logger.warning(f"[Lottery] 删除旧奖池备份失败: {old} ({e})")
+
+    def _load_pool_data(self) -> Tuple[Optional[dict], Optional[PoolState]]:
+        """读取磁盘上的奖池原始 JSON；文件缺失/损坏/不完整时返回错误状态。"""
+        self._ensure_pool_file()
+        if not self.pool_path.exists():
+            state = PoolState(
+                by_grade={"A": [], "B": [], "C": []}, counts={"A": 0, "B": 0, "C": 0}
+            )
+            state.missing_file = True
+            state.errors.append("未找到 lottery_pool.json")
+            return None, state
+        try:
+            text = self.pool_path.read_text(encoding="utf-8")
+        except OSError as e:
+            state = PoolState(
+                by_grade={"A": [], "B": [], "C": []}, counts={"A": 0, "B": 0, "C": 0}
+            )
+            state.errors.append(f"读取失败: {e}")
+            return None, state
+        state = self._parse_pool(text)
+        if not state.complete:
+            return None, state
+        try:
+            data = json.loads(text)
+        except (TypeError, ValueError) as e:
+            state.errors.append(f"JSON 解析失败: {e}")
+            return None, state
+        if not isinstance(data, dict):
+            state.errors.append("顶层必须是 JSON 对象")
+            return None, state
+        return data, state
+
+    def _write_pool_data(self, data: dict) -> Path:
+        """校验通过后备份旧文件并原子写入新奖池；清空缓存使其立即生效。"""
+        text = json.dumps(data, ensure_ascii=False, indent=2)
+        state = self._parse_pool(text)
+        if not state.complete:
+            detail = "；".join(state.errors) or "奖池不完整"
+            raise ValueError(detail)
+        backup_path = self._backup_pool_file()
+        tmp = self.pool_path.with_name(self.pool_path.name + ".tmp")
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, self.pool_path)
+        self._pool_cache_key = None
+        self._pool_cache = None
+        return backup_path
+
+    def pool_replace_item(
+        self,
+        faith: str,
+        grade: str,
+        names: List[str],
+        index: Optional[int] = None,
+    ) -> dict:
+        """「抽奖录入」单条/整组替换。
+
+        返回 `{"ok": bool, "error": str, "changes": [(旧, 新), ...],
+        "backup": str, "total": int}`；任何校验失败都不写盘。
+        """
+        result = {
+            "ok": False, "error": "", "changes": [], "backup": "", "total": 0,
+            "faith": faith, "grade": grade,
+        }
+        grade = str(grade or "").strip().upper()
+        if faith not in VALID_FAITHS:
+            result["error"] = f"未知信仰：{faith}"
+            return result
+        if grade not in constants.LOTTERY_POOL_PER_FAITH:
+            result["error"] = f"未知等级：{grade}（仅支持 A/B/C）"
+            return result
+
+        data, state = self._load_pool_data()
+        if data is None:
+            if state is not None and state.missing_file:
+                result["error"] = messages.POOL_MISSING
+            else:
+                result["error"] = messages.POOL_NOT_READY
+            return result
+
+        slots = data.get(faith, {}).get(grade)
+        if not isinstance(slots, list):
+            result["error"] = messages.POOL_NOT_READY
+            return result
+        expected = constants.LOTTERY_POOL_PER_FAITH[grade]
+
+        new_names = [str(n).strip() for n in names]
+        for name in new_names:
+            if not self._valid_item_name(name):
+                result["error"] = messages.POOL_INVALID_NAME.format(name=name)
+                return result
+
+        if index is not None:
+            if not (1 <= index <= expected):
+                result["error"] = messages.POOL_BAD_INDEX.format(
+                    faith=faith, grade=grade, max=expected
+                )
+                return result
+            if len(new_names) != 1:
+                result["error"] = messages.POOL_ENTRY_USAGE
+                return result
+            positions = [index - 1]
+        else:
+            if grade == "A" and len(new_names) == 1:
+                positions = [0]
+            elif len(new_names) == expected:
+                positions = list(range(expected))
+            else:
+                result["error"] = messages.POOL_COUNT_ERROR.format(
+                    faith=faith, grade=grade, expected=expected
+                )
+                return result
+
+        changes = []
+        for pos, name in zip(positions, new_names):
+            old = slots[pos]
+            changes.append((str(old), name))
+            slots[pos] = name
+
+        # 全池同名唯一：只检查新名字是否与其他槽位冲突（同槽位原名不算冲突）
+        all_names = []
+        for f in VALID_FAITHS:
+            for g in ("C", "B", "A"):
+                arr = data.get(f, {}).get(g)
+                if isinstance(arr, list):
+                    all_names.extend(str(x).strip() for x in arr)
+        counts = Counter(all_names)
+        dupes = [n for _, n in changes if counts.get(n, 0) > 1]
+        if dupes:
+            result["error"] = messages.POOL_DUPLICATE_NAME.format(name=dupes[0])
+            return result
+
+        try:
+            backup = self._write_pool_data(data)
+        except (OSError, ValueError) as e:
+            logger.error(f"[Lottery] 奖池写入失败: {e}")
+            result["error"] = messages.POOL_WRITE_FAILED.format(reason=e)
+            return result
+
+        new_state = self.pool_status()
+        result.update(
+            ok=True,
+            changes=changes,
+            backup=str(backup),
+            total=new_state.total,
+        )
+        return result
 
     # ── 抽奖 ──
 

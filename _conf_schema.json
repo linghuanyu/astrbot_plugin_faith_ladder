@@ -140,7 +140,7 @@
   },
   "feature_lottery_enabled": {
     "description": "启用道具抽奖 / 道具分解（抽奖列表与重置概率为诸神管理指令）",
-    "hint": "关闭后抽奖/分解静默；抽奖列表与重置抽奖概率仍可由诸神使用。道具库在数据目录的 lottery_pool.json，手动维护。",
+    "hint": "关闭后抽奖/分解静默；抽奖列表与重置抽奖概率仍可由诸神使用。道具库在数据目录的 lottery_pool.json，可用超管指令「抽奖录入」替换单条道具（自动备份）。",
     "type": "bool",
     "default": true
   }

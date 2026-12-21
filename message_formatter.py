@@ -186,6 +186,7 @@ def format_help(config: dict, *, is_god: bool = True) -> str:
     cmd_lottery_list = CMD_NAMES["lottery_list"]
     cmd_lottery_decompose = CMD_NAMES["lottery_decompose"]
     cmd_lottery_reset = CMD_NAMES["lottery_reset_rate"]
+    cmd_lottery_replace = CMD_NAMES["lottery_replace_pool"]
     cmd_grant_faith = CMD_NAMES["grant_faith_points"]
     cmd_take_faith = CMD_NAMES["deduct_faith_points"]
     init_ladder = constants.INIT_LADDER_SCORE
@@ -264,6 +265,7 @@ def format_help(config: dict, *, is_god: bool = True) -> str:
             f"{cmd_lottery_list} - 按 A→C 查看道具库与本群累计/基础概率"
             f"（诸神；同群冷却 {constants.LOTTERY_LIST_COOLDOWN_SECONDS}s）\n"
             f"{cmd_lottery_reset} 确认 - 重置本群抽奖累计投入（诸神）\n"
+            f"{cmd_lottery_replace} <信仰> <A|B|C> ... - 替换奖池单条道具，立即生效并备份旧池（管理员）\n"
             f"{cmd_grant_faith} <玩家名|@用户> <数量> - 赐予信仰点（单次最多 100 万）(诸神)\n"
             f"{cmd_take_faith} <玩家名|@用户> <数量> - 扣除信仰点（余额不足拒绝）(诸神)\n"
         )

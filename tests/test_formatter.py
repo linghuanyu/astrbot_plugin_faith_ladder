@@ -169,7 +169,7 @@ class TestFormatHelp:
         for key in (
             "ladder", "query", "set_class", "add_score", "admin", "whitelist", "help",
             "lottery_draw", "lottery_list", "lottery_decompose",
-            "lottery_reset_rate",
+            "lottery_reset_rate", "lottery_replace_pool",
             "grant_faith_points", "deduct_faith_points",
         ):
             assert CMD_NAMES[key] in result
@@ -265,7 +265,7 @@ class TestFormatHelpPlayerView:
             "赐予道具", "收回道具", "清除储物空间", "绑定QQ @",
             "添加状态", "移除状态", "清除状态", "重命名状态",
             "祈愿管理", "禁言", "赐予信仰点", "扣除信仰点",
-            "抽奖列表", "重置抽奖概率", "未绑定",
+            "抽奖列表", "重置抽奖概率", "抽奖录入", "未绑定",
         ):
             assert hidden not in text, f"玩家帮助不该出现 {hidden}"
 

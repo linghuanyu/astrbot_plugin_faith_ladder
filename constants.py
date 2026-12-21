@@ -117,6 +117,8 @@ LOTTERY_REQUEST_ID_MAX_LENGTH = 128
 LOTTERY_LIST_COOLDOWN_SECONDS = 3600
 LOTTERY_ECONOMY_RECORD_KEEP = 50
 LOTTERY_REPLAY_MINUTES = 1440
+# 「抽奖录入」改写奖池前的备份保留份数（backups/lottery_pool_backup_*.json）
+LOTTERY_POOL_BACKUP_KEEP = 5
 
 # ========== 赠送道具 ==========
 

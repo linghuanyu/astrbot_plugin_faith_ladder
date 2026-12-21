@@ -209,6 +209,7 @@ class TestHelpHidesDisabledFeatures:
         assert "道具抽奖 记录 <玩家名|@用户>" in text
         assert "抽奖列表" in text
         assert "重置抽奖概率" in text
+        assert "抽奖录入" in text
         assert "赐予信仰点" in text
         assert "扣除信仰点" in text
 

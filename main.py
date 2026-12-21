@@ -90,7 +90,7 @@ except ImportError as e:
     "astrbot_plugin_faith_ladder",
     "custom",
     "双积分排名插件，登神之路+觐见之梯双榜展示，支持弃誓/立誓系统、批量录入、道具储物空间与赠送（手续费）、全群累计抽奖概率与诸神管理、祈愿试炼组队、QQ群管指令，文案取《诸神愚戏》原文用词，适用于社群活动积分管理。仅支持群聊使用。",
-    "4.1.9"
+    "4.2.0"
 )
 class FaithLadderPlugin(
     ScoreboardCommandsMixin,
@@ -841,6 +841,15 @@ class FaithLadderPlugin(
     async def cmd_lottery_decompose(self, event: AstrMessageEvent):
         """按编号或名字分解道具。"""
         async for result in self._lottery_decompose_impl(event):
+            yield result
+
+    @filter.command(
+        "抽奖录入",
+        alias={"替换抽奖库", "替换奖池", "replacepool"},
+    )
+    async def cmd_lottery_pool_entry(self, event: AstrMessageEvent):
+        """超管单条替换奖池道具，立即生效并自动备份旧奖池。"""
+        async for result in self._pool_entry_impl(event):
             yield result
 
     @filter.command("赐予信仰点", alias={"givefaith"})

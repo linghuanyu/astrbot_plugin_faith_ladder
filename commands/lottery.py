@@ -337,6 +337,68 @@ class LotteryCommandsMixin:
         )
         yield event.plain_result(messages.format_reset_rate_result(old))
 
+    # ── 抽奖录入（超管替换奖池单条） ──
+
+    @staticmethod
+    def _pool_entry_args(event: "AstrMessageEvent") -> str:
+        """取「抽奖录入」参数原文；不剥 @/CQ 码，避免道具名中的字符被误删。"""
+        text = str(getattr(event, "message_str", "") or "").strip()
+        for name in ("抽奖录入", "替换抽奖库", "替换奖池", "replacepool"):
+            if text == name:
+                return ""
+            if text.startswith(name) and len(text) > len(name) and text[len(name)].isspace():
+                return text[len(name):].strip()
+        return ""
+
+    async def _pool_entry_impl(self, event: "AstrMessageEvent"):
+        blocked, gate_msg = await self._gate(event, None)
+        if blocked:
+            if gate_msg:
+                yield event.plain_result(gate_msg)
+            return
+        if not self._is_super_admin(event):
+            if not self._cfg("feature_lottery_enabled"):
+                self._stop_event_quietly(event)
+                return
+            yield event.plain_result(PERMISSION_DENIED["god_only"])
+            return
+
+        args = self._pool_entry_args(event)
+        parts = args.split()
+        if len(parts) not in (3, 4):
+            yield event.plain_result(messages.POOL_ENTRY_USAGE)
+            return
+
+        faith, grade = parts[0], to_halfwidth(parts[1]).strip().upper()
+        index: Optional[int] = None
+        if len(parts) == 3:
+            names = [parts[2]]
+        else:
+            pos_token = to_halfwidth(parts[2]).strip()
+            if pos_token in ("1", "2"):
+                index = int(pos_token)
+                names = [parts[3]]
+            else:
+                names = [parts[2], parts[3]]
+
+        try:
+            result = self.lottery_service.pool_replace_item(
+                faith, grade, names, index=index
+            )
+        except Exception:
+            logger.exception("[Lottery] 抽奖录入失败")
+            yield event.plain_result("更新奖池失败，请稍后再试。")
+            return
+        if not result.get("ok"):
+            yield event.plain_result(result.get("error") or messages.POOL_ENTRY_USAGE)
+            return
+        logger.info(
+            "[Lottery] %s 抽奖录入 %s.%s：%s",
+            event.get_sender_id(), result.get("faith"), result.get("grade"),
+            " / ".join(f"{old} -> {new}" for old, new in result.get("changes", [])),
+        )
+        yield event.plain_result(messages.format_pool_replace_result(result))
+
     # ── 道具分解 ──
 
     async def _lottery_decompose_impl(self, event: "AstrMessageEvent"):

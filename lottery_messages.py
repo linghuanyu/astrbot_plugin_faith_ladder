@@ -63,6 +63,35 @@ POOL_INCOMPLETE = "奖池尚未配置完成（当前 {have}/{total} 件），暂
 POOL_EMPTY = "奖池尚未配置。"
 POOL_CONFIG_ERROR = "奖池配置有误，暂不可抽；请检查 lottery_pool.json。"
 
+POOL_ENTRY_USAGE = (
+    "用法：抽奖录入 <信仰> <等级> ...（仅管理员；替换后立即生效，旧奖池自动备份）\n"
+    "  A 级：抽奖录入 <信仰> A <新道具名>（也可写 抽奖录入 <信仰> A 1 <新道具名>）\n"
+    "  B/C 按位置：抽奖录入 <信仰> <B|C> <1|2> <新道具名>\n"
+    "  B/C 整组：抽奖录入 <信仰> <B|C> <新道具名1> <新道具名2>\n"
+    "  示例：抽奖录入 诞育 A 新神兵\n"
+    "  道具名不能含空白，且不能与池内其他道具重名。"
+)
+POOL_INVALID_NAME = "非法道具名：{name}（不能含空白/控制字符，1-30 字，不能带有效等级括号）。"
+POOL_COUNT_ERROR = "{faith} 的 {grade} 需要 {expected} 个名字（按位置改请写成：抽奖录入 {faith} {grade} <1|2> <新名>）。"
+POOL_BAD_INDEX = "{faith} 的 {grade} 只有 {max} 个位置，位置必须是 1-{max}。"
+POOL_DUPLICATE_NAME = "道具名重复：{name}（全池道具名必须唯一）。"
+POOL_WRITE_FAILED = "奖池写入失败：{reason}"
+POOL_NOT_READY = "当前奖池未配置完整（或文件有误），无法替换；请先手动修复 lottery_pool.json。"
+
+
+def format_pool_replace_result(result: Dict) -> str:
+    """单条替换成功回执：列出 旧 → 新、整池件数、备份文件名。"""
+    faith = result.get("faith", "")
+    grade = result.get("grade", "")
+    lines = [f"已更新奖池：{faith} · {grade} 级"]
+    for old, new in result.get("changes", []):
+        lines.append(f"  {old} → {new}")
+    lines.append(f"当前整池共 {result.get('total', 0)} 件；旧奖池已备份。")
+    backup = result.get("backup")
+    if backup:
+        lines.append(f"备份：{backup}")
+    return "\n".join(lines)
+
 NOT_FOUND_PLAYER = "在本宇宙未寻找到（{name}）"
 NOT_FOUND_ITEM = "没有找到道具：{name}"
 ITEM_AMBIGUOUS = "同名道具存在多个等级，请写成「道具名（等级）」或使用编号。"
