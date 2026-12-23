@@ -105,7 +105,7 @@ class TestRegisterPlayerAtomicity:
         )
 
         assert ok is False
-        assert "注册回滚" in message, message
+        assert "注册回退" in message, message
         assert await db_manager.get_player_by_name("g1", "李四") is None, "必须整体回滚"
         # 原有绑定不受影响
         assert (await db_manager.get_player_by_name("g1", "张三")).qq_id == "222"

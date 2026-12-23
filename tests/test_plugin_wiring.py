@@ -48,7 +48,14 @@ def _make_filter_module():
     class PermissionType:
         ADMIN = "admin"
 
+    class EventMessageType:
+        GROUP_MESSAGE = "group"
+        PRIVATE_MESSAGE = "private"
+        OTHER_MESSAGE = "other"
+        ALL = "all"
+
     mod.PermissionType = PermissionType
+    mod.EventMessageType = EventMessageType
     sys.modules[mod.__name__] = mod
     return mod
 
@@ -69,12 +76,6 @@ def _install_astrbot_stub(data_root: Path):
             self.config = {}
 
     class Context:
-        def __init__(self):
-            self.event_handlers = []
-
-        def register_event_handler(self, fn):
-            self.event_handlers.append(fn)
-
         def send_message(self, umo, chain):  # pragma: no cover - 冒烟测试不会触发
             raise NotImplementedError
 
@@ -177,8 +178,10 @@ class TestPluginStartup:
             assert not await plugin.db_manager._table_exists("inventory_easter_eggs")
             assert not await plugin.db_manager._table_exists("god_wagers")
 
-            # 白名单成员变动监听已注册（它在崩溃点之后，此前同样没注册上）
-            assert context.event_handlers, "群成员变动监听未注册"
+            # 群成员变动监听通过事件过滤器装饰器注册（真实宿主没有 register_event_handler）
+            handlers = getattr(plugin.on_group_member_change, "__handlers__", [])
+            assert any(h["kind"] == "event_message_type" for h in handlers), \
+                "群成员变动监听未注册 event_message_type"
         finally:
             await plugin.terminate()
 

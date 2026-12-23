@@ -199,6 +199,23 @@ class TestDraw:
         assert "保底进度" not in out.reply
         assert "保底：" not in out.reply
 
+    async def test_reply_title_includes_player_name(self, ctx, monkeypatch):
+        _, svc, _ = ctx
+        monkeypatch.setattr(lottery_service_module, "random", _FakeRandom([0.5]))
+        out = await svc.draw("g1", "u1", "Alice", 1, request_id="m1")
+        assert out.reply.startswith("【道具抽奖 · 单抽】Alice\n")
+        out10 = await svc.draw("g1", "u1", "Alice", 10, request_id="m2")
+        assert out10.reply.startswith("【道具抽奖 · 十连】Alice\n")
+
+    async def test_insufficient_points_message_has_player_name(self, ctx, monkeypatch):
+        db, svc, _ = ctx
+        await db.update_faith_points("g1", "u1", -9900, "test", "drain")
+        monkeypatch.setattr(lottery_service_module, "random", _FakeRandom([0.5]))
+        out = await svc.draw("g1", "u1", "Alice", 1, request_id="m1")
+        assert out.code == "insufficient"
+        assert "信仰点不足" in out.reply and "Alice" in out.reply
+        assert str(constants.LOTTERY_SINGLE_COST) in out.reply
+
     async def test_insufficient_points_zero_write(self, ctx, monkeypatch):
         db, svc, _ = ctx
         await db.update_faith_points("g1", "u1", -9900, "test", "drain")

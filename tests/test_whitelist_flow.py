@@ -27,12 +27,16 @@ class _Event:
     """指令与 notice 事件共用的最小事件。"""
 
     def __init__(self, sender_id="999", role="member", group_id="100",
-                 text="", notice=None, self_id="1"):
+                 text="", notice=None, self_id="1", umo=None, bot=None):
         self._sender_id = sender_id
         self._self_id = self_id
         self.message_obj = _MessageObj(role, group_id, raw_message=notice)
         self.message_str = text
         self.stopped = False
+        if umo is not None:
+            self.unified_msg_origin = umo
+        if bot is not None:
+            self.bot = bot
 
     def get_sender_id(self):
         return self._sender_id
@@ -65,6 +69,37 @@ async def _plugin(config):
 
 AUTO_GROUP = "777"
 CONFIG = {"admin_ids": ["999"], "auto_whitelist_group": AUTO_GROUP}
+JOIN_TEXT = (
+    "有新成员（{user_id}）加入，已记入待审名单；"
+    "管理员可发送「白名单 待审」查看，或用「白名单 全部通过」一次确认。"
+)
+
+
+class _FakeContext:
+    """假 context：记录 send_message 调用；fail=True 时模拟发送失败。"""
+
+    def __init__(self, fail=False):
+        self.fail = fail
+        self.sent = []
+
+    async def send_message(self, umo, chain):
+        if self.fail:
+            raise RuntimeError("context send failed")
+        self.sent.append((umo, chain))
+
+
+class _FakeBot:
+    """假 bot：记录 call_action；fail=True 或 fail_send_group=True 时抛错。"""
+
+    def __init__(self, fail=False):
+        self.fail = fail
+        self.calls = []
+
+    async def call_action(self, action, **params):
+        if self.fail:
+            raise RuntimeError("call_action failed")
+        self.calls.append((action, params))
+        return {}
 
 
 class TestJoinCreatesPending:
@@ -89,6 +124,113 @@ class TestJoinCreatesPending:
                 _Event(notice=_notice("group_increase", AUTO_GROUP, "1"))
             )
             assert await p.db_manager.get_pending_whitelist() == []
+
+
+class TestJoinNotification:
+    """入群进待审的同时要在对应群发一条文字提示（不回弹、不因发送失败丢待审）。"""
+
+    async def test_context_send_message_receives_prompt(self, stubbed_astrbot):
+        async with _plugin(CONFIG) as p:
+            fake_context = _FakeContext()
+            p.context = fake_context
+            await p._group_member_change_impl(
+                _Event(
+                    notice=_notice("group_increase", AUTO_GROUP, "555"),
+                    umo=f"xiaoyu:GroupMessage:{AUTO_GROUP}",
+                )
+            )
+
+            assert len(fake_context.sent) == 1
+            umo, chain = fake_context.sent[0]
+            assert umo == f"xiaoyu:GroupMessage:{AUTO_GROUP}"
+            text = "".join(seg.text for seg in chain.chain)
+            assert text == JOIN_TEXT.format(user_id="555")
+            assert [r["entry_id"] for r in await p.db_manager.get_pending_whitelist()] == ["555"]
+
+    async def test_falls_back_to_bot_call_action_when_umo_missing(self, stubbed_astrbot):
+        async with _plugin(CONFIG) as p:
+            bot = _FakeBot()
+            await p._group_member_change_impl(
+                _Event(notice=_notice("group_increase", AUTO_GROUP, "555"), bot=bot)
+            )
+
+            assert len(bot.calls) == 1
+            action, params = bot.calls[0]
+            assert action == "send_group_msg"
+            assert params == {
+                "group_id": int(AUTO_GROUP),
+                "message": JOIN_TEXT.format(user_id="555"),
+            }
+            assert isinstance(params["message"], str), "裸协议调用只能传纯字符串"
+            assert [r["entry_id"] for r in await p.db_manager.get_pending_whitelist()] == ["555"]
+
+    async def test_both_channels_failing_still_records_pending(self, stubbed_astrbot):
+        async with _plugin(CONFIG) as p:
+            p.context = _FakeContext(fail=True)
+            await p._group_member_change_impl(
+                _Event(
+                    notice=_notice("group_increase", AUTO_GROUP, "555"),
+                    umo=f"xiaoyu:GroupMessage:{AUTO_GROUP}",
+                    bot=_FakeBot(fail=True),
+                )
+            )
+
+            assert [r["entry_id"] for r in await p.db_manager.get_pending_whitelist()] == ["555"]
+
+    async def test_other_group_gets_no_notification(self, stubbed_astrbot):
+        async with _plugin(CONFIG) as p:
+            fake_context = _FakeContext()
+            p.context = fake_context
+            bot = _FakeBot()
+            await p._group_member_change_impl(
+                _Event(notice=_notice("group_increase", "888", "555"), bot=bot)
+            )
+
+            assert fake_context.sent == []
+            assert bot.calls == []
+            assert await p.db_manager.get_pending_whitelist() == []
+
+    async def test_existing_god_gets_no_notification(self, stubbed_astrbot):
+        async with _plugin(CONFIG) as p:
+            await p.db_manager.add_to_whitelist("user", "555", "999")
+            fake_context = _FakeContext()
+            p.context = fake_context
+            bot = _FakeBot()
+            await p._group_member_change_impl(
+                _Event(
+                    notice=_notice("group_increase", AUTO_GROUP, "555"),
+                    umo=f"xiaoyu:GroupMessage:{AUTO_GROUP}",
+                    bot=bot,
+                )
+            )
+
+            assert fake_context.sent == []
+            assert bot.calls == []
+            assert await p.db_manager.get_pending_whitelist() == []
+
+    async def test_existing_pending_gets_no_duplicate_notification(self, stubbed_astrbot):
+        async with _plugin(CONFIG) as p:
+            await p.db_manager.add_pending("555", "manual")
+            fake_context = _FakeContext()
+            p.context = fake_context
+            await p._group_member_change_impl(
+                _Event(
+                    notice=_notice("group_increase", AUTO_GROUP, "555"),
+                    umo=f"xiaoyu:GroupMessage:{AUTO_GROUP}",
+                )
+            )
+
+            assert fake_context.sent == []
+
+    async def test_notify_group_returns_bool(self, stubbed_astrbot):
+        """`_notify_group` 返回是否发送成功；无 context 时 False 且不抛错。"""
+        async with _plugin(CONFIG) as p:
+            assert await p._notify_group(AUTO_GROUP, "x") is False
+            p.context = _FakeContext(fail=True)
+            p._remember_umo(AUTO_GROUP, _Event(umo=f"xiaoyu:GroupMessage:{AUTO_GROUP}"))
+            assert await p._notify_group(AUTO_GROUP, "x") is False
+            p.context = _FakeContext()
+            assert await p._notify_group(AUTO_GROUP, "x") is True
 
 
 class TestReviewCommands:

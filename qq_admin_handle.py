@@ -147,6 +147,7 @@ class QQAdminHandler:
         get_faith_fn=None,  # async (user_id: str) -> str|None
         gate_fn=None,
         drop_member_fn=None,  # async (group_id: str, qq: str) -> None
+        is_whitelisted_fn=None,  # async (user_id: str) -> bool
     ):
         """注入权限/信仰/管理员判定回调，使群管逻辑不直接依赖插件实例，便于单独复用与测试。"""
         self._check_perm = check_perm_fn
@@ -158,6 +159,7 @@ class QQAdminHandler:
         self._get_faith = get_faith_fn
         self._gate_fn = gate_fn
         self._drop_member = drop_member_fn
+        self._is_whitelisted = is_whitelisted_fn
 
     async def _preflight(self, event) -> Tuple[bool, Optional[str]]:
         """入口闸门：群访问控制与功能开关。未注入回调时不拦截（保持可独立测试）。"""
@@ -191,13 +193,38 @@ class QQAdminHandler:
         return bool(await _resolve(self._is_admin(event)))
 
     async def _get_member_info(self, event: AiocqhttpMessageEvent, user_id: str) -> dict:
-        """获取群成员信息（一次 API 调用获取角色、名片、昵称）。"""
+        """获取群成员信息（用于展示昵称；失败返回空 dict，由调用方回退 QQ 号）。"""
         try:
             return await event.bot.get_group_member_info(
                 group_id=int(event.get_group_id()), user_id=int(user_id)
             ) or {}
         except Exception:
             return {}
+
+    async def _whitelist_protection(self, uid: str) -> Tuple[bool, str, bool]:
+        """白名单保护判定：返回 `(是否受保护, 信仰展示, 查询是否失败)`。
+
+        仅 DB 白名单成员受保护；未注入查询回调时视为无保护（兼容独立构造/测试）。
+        查询异常 fail-closed：返回 `(True, "", True)` 让调用方跳过该目标，避免把
+        「没查到」当成「不在白名单」而误禁言/误踢。白名单成员未设置信仰时展示
+        「未设定」（沿用插件既有占位口径）。
+        """
+        if self._is_whitelisted is None:
+            return False, "", False
+        try:
+            hit = bool(await _resolve(self._is_whitelisted(str(uid))))
+        except Exception as e:
+            logger.warning(f"[QQAdmin] 白名单保护查询失败 user={uid}: {e}")
+            return True, "", True
+        if not hit:
+            return False, "", False
+        try:
+            faith = await _resolve(self._get_faith(str(uid)))
+        except Exception as e:
+            logger.warning(f"[QQAdmin] 读取白名单成员信仰失败 user={uid}: {e}")
+            faith = None
+        faith = str(faith).strip() if faith else ""
+        return True, (faith or "未设定"), False
 
     # === 禁言 ===
 
@@ -214,7 +241,8 @@ class QQAdminHandler:
             event.stop_event()
             return
 
-        targets = get_ats(event)
+        # @全体成员（qq="all"）不是可禁言用户；非数字目标直接过滤
+        targets = [uid for uid in get_ats(event) if str(uid).isdigit()]
         if not targets:
             yield event.plain_result("请 @ 要禁言的用户。")
             event.stop_event()
@@ -238,15 +266,12 @@ class QQAdminHandler:
         for uid in targets:
             info = await self._get_member_info(event, uid)
             nickname = info.get("card") or info.get("nickname") or str(uid)
-            if not info:
-                # 角色未知时不冒险操作，避免 API 抖动导致群主/管理员被误禁言
-                errors.append(f"{nickname} — 无法获取群成员信息（角色未知），已跳过")
+            protected, faith_label, lookup_failed = await self._whitelist_protection(uid)
+            if lookup_failed:
+                errors.append(f"{nickname} — 白名单保护查询失败，已跳过")
                 continue
-            role = info.get("role", "member")
-
-            if role in ("owner", "admin"):
-                label = "群主" if role == "owner" else "管理员"
-                errors.append(f"{nickname} — {label}不可操作")
+            if protected:
+                errors.append(f"{nickname} — 无法禁言【{faith_label}】")
                 continue
             try:
                 await event.bot.set_group_ban(
@@ -420,7 +445,8 @@ class QQAdminHandler:
             event.stop_event()
             return
 
-        targets = get_ats(event)
+        # @全体成员（qq="all"）不是可踢出用户；非数字目标直接过滤
+        targets = [uid for uid in get_ats(event) if str(uid).isdigit()]
         if not targets:
             yield event.plain_result("请 @ 要踢出的用户。")
             event.stop_event()
@@ -432,15 +458,12 @@ class QQAdminHandler:
         for uid in targets:
             info = await self._get_member_info(event, uid)
             nickname = info.get("card") or info.get("nickname") or str(uid)
-            if not info:
-                # 角色未知时不冒险操作，避免 API 抖动导致群主/管理员被误踢
-                errors.append(f"{nickname} — 无法获取群成员信息（角色未知），已跳过")
+            protected, faith_label, lookup_failed = await self._whitelist_protection(uid)
+            if lookup_failed:
+                errors.append(f"{nickname} — 白名单保护查询失败，已跳过")
                 continue
-            role = info.get("role", "member")
-
-            if role in ("owner", "admin"):
-                label = "群主" if role == "owner" else "管理员"
-                errors.append(f"{nickname} — {label}不可操作")
+            if protected:
+                errors.append(f"{nickname} — 无法踢出【{faith_label}】")
                 continue
             try:
                 await event.bot.set_group_kick(

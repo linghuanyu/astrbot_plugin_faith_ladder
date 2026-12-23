@@ -18,6 +18,9 @@ if TYPE_CHECKING:
 
 from astrbot_plugin_faith_ladder import constants
 from astrbot_plugin_faith_ladder.cooldown import cooldown_check
+from astrbot_plugin_faith_ladder.commands.shared import (
+    resolve_at_target, sync_group_card, sync_group_cards,
+)
 from astrbot_plugin_faith_ladder.messages import (
     BATCH_ALL_SUCCESS,
     BATCH_COMPACT_PREVIEW_FOOTER,
@@ -65,15 +68,30 @@ class ScoreCommandsMixin:
         if not args:
             args = self._get_args(event, "addscore") or self._get_args(event, "加分")
 
-        parts = args.split()
-        if len(parts) != 3:
-            yield event.plain_result(
-                f"用法：录入积分 <玩家名> <天梯分变化> <觐见梯变化>\n"
-                f"示例：录入积分 张三 100 50"
-            )
+        # @ 目标支持：_get_args 已剥掉 @ 文本，@ 后只剩两个分数 token
+        has_at, at_player, at_error = await resolve_at_target(self, event, group_id)
+        if at_error:
+            yield event.plain_result(at_error)
             return
 
-        target_name, ladder_str, pilgrimage_str = parts
+        parts = args.split()
+        if has_at:
+            if len(parts) != 2:
+                yield event.plain_result(
+                    f"用法：录入积分 @玩家 <天梯分变化> <觐见梯变化>\n"
+                    f"示例：录入积分 @张三 100 50"
+                )
+                return
+            target_name = at_player.player_name
+            ladder_str, pilgrimage_str = parts
+        else:
+            if len(parts) != 3:
+                yield event.plain_result(
+                    f"用法：录入积分 <玩家名> <天梯分变化> <觐见梯变化>\n"
+                    f"示例：录入积分 张三 100 50"
+                )
+                return
+            target_name, ladder_str, pilgrimage_str = parts
 
         max_name_len = constants.PLAYER_NAME_MAX_LENGTH
         if len(target_name) > max_name_len:
@@ -90,7 +108,10 @@ class ScoreCommandsMixin:
             return
 
         # 3.10.1 起固定允许负分
-        target_player = await self.db_manager.get_player_by_name(group_id, target_name)
+        if has_at:
+            target_player = at_player
+        else:
+            target_player = await self.db_manager.get_player_by_name(group_id, target_name)
         if not target_player:
             yield event.plain_result(PLAYER_NOT_FOUND.format(name=target_name))
             return
@@ -99,6 +120,12 @@ class ScoreCommandsMixin:
         success, message = await self.ladder_service.add_score(
             group_id, target_id, target_name, ladder_delta, pilgrimage_delta, user_id
         )
+        if success:
+            # 分数已提交：按最新记录同步群名片（失败只记日志，不影响回复）
+            latest = await self.db_manager.get_player(group_id, target_id)
+            if latest is None:
+                latest = await self.db_manager.get_player_by_name(group_id, target_name)
+            await sync_group_card(self, event, group_id, latest)
         yield event.plain_result( message)
 
     # === 紧凑格式批量录入：待确认状态（内存态） ===
@@ -150,9 +177,13 @@ class ScoreCommandsMixin:
         # 参数与文本都有效，此时才占用冷却
         self.cooldown_manager.set_cooldown(cd_key)
 
+        changed_players = []
         success_count, success_details, skipped = await self.ladder_service.batch_add_scores(
-            group_id, parsed_list, user_id
+            group_id, parsed_list, user_id, changed_players=changed_players
         )
+        # 批量事务已提交：只对积分确有变化的玩家同步群名片（去重、限并发，失败只记日志）
+        if changed_players:
+            await sync_group_cards(self, event, group_id, changed_players)
 
         if success_count == 0 and not skipped:
             # 零成功且零跳过：只可能是事务失败回滚（玩家全不存在时 skipped 会带回名字）

@@ -221,8 +221,14 @@ class TestFormatHelpOathCommands:
 
     def test_defaults_when_config_missing(self):
         text = format_help({})
-        assert "立誓 <玩家名>" in text
+        assert "立誓 <玩家名> <命途>" in text
         assert "弃誓 <玩家名>" in text
+
+    def test_register_requires_at_and_supports_at_targets(self):
+        text = format_help({})
+        assert "录入玩家 @用户" in text
+        assert "手动指定全部参数" not in text
+        assert "设置职业 <玩家名> <职业>" in text
 
 
 class TestFormatHelpInitScores:

@@ -54,11 +54,25 @@ class PlayerResolver:
         if bound:
             return bound, None
         try:
-            info = await event.bot.get_group_member_info(
-                group_id=int(group_id), user_id=int(at_user_id)
-            )
+            try:
+                # no_cache=True：协议端默认缓存群名片，刚改完名片就 @ 会读到旧版
+                # （与 _fetch_member_card 同样的线上问题），这里必须绕开缓存。
+                info = await event.bot.get_group_member_info(
+                    group_id=int(group_id), user_id=int(at_user_id), no_cache=True
+                )
+            except TypeError:
+                # 老协议端/包装不认 no_cache：退回普通调用（保持旧行为）
+                info = await event.bot.get_group_member_info(
+                    group_id=int(group_id), user_id=int(at_user_id)
+                )
             card = info.get("card") or info.get("nickname") or ""
-        except Exception:
+        except Exception as e:
+            # 取不到群名片（机器人不在群、无权限、协议端异常）时 @ 仍可能靠 QQ 绑定
+            # 命中；但走到这里说明还没命中绑定，留痕便于排查"@ 了人却无法识别"。
+            logger.warning(
+                f"[ResolvePlayer] 读取群名片失败，无法按名片匹配 @ 用户 "
+                f"group={group_id} qq={at_user_id}: {e}"
+            )
             return None, None
         if not card:
             return None, None

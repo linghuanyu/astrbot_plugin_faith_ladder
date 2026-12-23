@@ -222,17 +222,16 @@ class TestRegisterArgsClassify:
         assert await db_manager.get_player_by_name("10001", "小明") is not None
         assert await db_manager.get_player_by_name("10001", "子琅") is None
 
-    async def test_without_at_only_args_are_used(self, db_manager, stubbed_components):
+    async def test_without_at_is_rejected(self, db_manager, stubbed_components):
+        """录入必须 @ 目标成员：不再支持手动输入姓名录入。"""
         host = _Host(db_manager)
-        await _run(host, _Event(args="张三 生命 战士 1200 60"))
+        results = await _run(host, _Event(args="张三 生命 战士 1200 60"))
 
-        player = await db_manager.get_player_by_name("10001", "张三")
-        assert player is not None
-        assert player.class_ == "战士"
-        assert player.faith == "生命"
-        assert player.specific_faith is None
-        assert player.ladder_score == 1200
-        assert player.pilgrimage_score == 60
+        assert results, "应当有回复"
+        text = str(results[0])
+        assert "请 @ 要录入的群成员" in text
+        assert "不再支持手动输入姓名录入" in text
+        assert await db_manager.get_player_by_name("10001", "张三") is None
 
     async def test_card_read_failure_is_explained(self, db_manager, stubbed_components):
         """取不到群名片时要说清原因，而不是只报「缺少必要参数」。"""
@@ -322,10 +321,15 @@ class TestMentionLeakRegression:
         assert player.specific_faith == "混乱"
         assert await db_manager.get_player_by_name("10001", "渔夫") is None
 
-    async def test_alias_command_with_args(self, db_manager, stubbed_components):
-        """别名调用同样能取到参数（走真实 extract_args）。"""
+    async def test_alias_command_with_at_args(self, db_manager, stubbed_components):
+        """别名调用同样能取到 @ 后的参数（走真实 extract_args）。"""
         host = _Host(db_manager, real_args=True)
-        await _run(host, _Event(message_str="添加玩家 张三 生命 战士"))
+        await _run(host, _Event(
+            at_user_id="222",
+            card="【生命】张三 战士 1000 100",
+            message_str="添加玩家 @张三 生命 战士",
+            mentions=[("", "222")],
+        ))
 
         assert await db_manager.get_player_by_name("10001", "张三") is not None
 
@@ -369,31 +373,44 @@ class TestMissingParamsHint:
         assert "录入玩家 @用户 <命途> <职业>" in text
 
 
-class TestManualRegisterNotifies:
-    """无 @ 录入成功时也要 @ 到对应玩家（按名字在群成员里找唯一匹配）。"""
+class TestNoAtRejected:
+    """录入必须 @ 群成员：没有 @ 时直接回用法，不解析参数也不落库。"""
 
-    async def test_matching_member_is_atted(self, db_manager, stubbed_components):
+    async def test_no_at_reply_is_usage(self, db_manager, stubbed_components):
+        host = _Host(db_manager)
+        results = await _run(host, _Event(args="张三 生命 战士"))
+
+        assert results
+        text = str(results[0])
+        assert "用法：录入玩家 @用户 [姓名] [命途] [职业] [分] [分]" in text
+        assert "请 @ 要录入的群成员（不再支持手动输入姓名录入）。" in text
+        assert await db_manager.get_player_by_name("10001", "张三") is None
+
+    async def test_no_at_does_not_fall_back_to_member_lookup(
+        self, db_manager, stubbed_components
+    ):
+        """即使群成员里能按名字找到唯一匹配，也不允许无 @ 录入。"""
         host = _Host(db_manager)
         results = await _run(host, _Event(
             args="张三 生命 战士",
             members=[{"user_id": 555, "card": "【生命】张三"}],
         ))
 
-        chain = results[0]
-        assert isinstance(chain, list) and chain, "成功回复应当是 [@目标, 文案]"
-        assert any(getattr(seg, "qq", None) == 555 for seg in chain)
+        assert isinstance(results[0], str)
+        assert "请 @ 要录入的群成员" in results[0]
+        assert await db_manager.get_player_by_name("10001", "张三") is None
 
-    async def test_ambiguous_member_falls_back_to_plain(self, db_manager, stubbed_components):
+    async def test_at_success_reply_ats_the_target(self, db_manager, stubbed_components):
+        """@ 录入成功时回复恒为 [At(qq), Plain] 消息链。"""
         host = _Host(db_manager)
         results = await _run(host, _Event(
-            args="张三 生命 战士",
-            members=[
-                {"user_id": 555, "card": "张三"},
-                {"user_id": 556, "card": "张三 战士"},
-            ],
+            at_user_id="222",
+            card="【生命】张三 战士 1000 100",
         ))
 
-        assert isinstance(results[0], str), "多个同名成员时不 @，退回纯文本"
+        chain = results[0]
+        assert isinstance(chain, list) and chain, "成功回复应当是 [@目标, 文案]"
+        assert any(getattr(seg, "qq", None) == 222 for seg in chain)
 
 
 class TestNoCardManualFallback:
@@ -435,7 +452,9 @@ class TestSpecificFaithArgToPath:
     async def test_fate_maps_to_void_path(self, db_manager, stubbed_components):
         """写具体信仰「命运」→ 命途自动是「虚无」（v3.9.0 起的行为，钉死）。"""
         host = _Host(db_manager)
-        await _run(host, _Event(args="张三 命运 战士 1000 100"))
+        await _run(host, _Event(
+            args="张三 命运 战士 1000 100", at_user_id="222", card="",
+        ))
 
         player = await db_manager.get_player_by_name("10001", "张三")
         assert player is not None

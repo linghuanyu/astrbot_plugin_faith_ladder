@@ -482,7 +482,7 @@ class LadderService:
                     return False, f"玩家 {player_name} 已存在，无法重复录入。"
                 owner = await self.db.get_player_by_qq(group_id, qq_id) if qq_id else None
                 if owner:
-                    return False, f"QQ {qq_id} 已被玩家 {owner.player_name} 绑定，一个 QQ 在同一群只能绑定一个玩家。"
+                    return False, f"QQ {qq_id} 已被玩家 {owner.player_name} 绑定。"
                 player_id = await self.db.insert_player(group_id, player_name, qq_id)
                 if not await self.db.set_player_class(
                     group_id, player_id, class_name, faith_name, commit=False,
@@ -498,7 +498,7 @@ class LadderService:
                 ):
                     raise RuntimeError('注册初始积分写入失败')
         except aiosqlite.IntegrityError:
-            return False, "玩家名或 QQ 编号存在冲突，注册回滚。"
+            return False, "玩家名或 QQ 编号存在冲突，注册回退。"
 
         # 新玩家会影响榜单名次，必须失效缓存（否则榜单最多陈旧 30 秒）
         self.invalidate_leaderboard_cache(group_id)
@@ -743,7 +743,7 @@ class LadderService:
             if not name:
                 continue
 
-            # 提取天梯积分（兼容 "登神之路" / "封神之路" / "登神指路"）
+            # 提取天梯积分（只认 "登神之路"）
             # 正负号与冒号都是可选的：文档一直这么承诺，但正则强制要求 [+-]，
             # 于是「【登神之路 16】」被静默当成 0（若这是该玩家唯一的数据，整块还会被丢弃）
             # 加减号还额外认全角（＋U+FF0B / －U+FF0D）——中文输入法下很常见，
@@ -751,7 +751,7 @@ class LadderService:
             # 字符类里连字符**必须放首位**：写成 [+-＋－] 会被当成 "+ 到 ＋" 的区间，
             # 而 U+002B..U+FF0B 覆盖了全部 ASCII 数字，` 16` 的 1 会被吃成符号
             # （tests/test_review_fixes.py 的 test_sign_is_optional 逮到过）。
-            ladder_match = re.search(r'(?:登神之路|封神之路|登神指路)[:：]?\s*([-+＋－]?)\s*(\d+)', part)
+            ladder_match = re.search(r'登神之路[:：]?\s*([-+＋－]?)\s*(\d+)', part)
             if ladder_match:
                 sign = -1 if to_halfwidth(ladder_match.group(1)) == '-' else 1
                 ladder_delta = sign * int(ladder_match.group(2))
@@ -818,14 +818,19 @@ class LadderService:
         group_id: str,
         parsed_list: List[Dict[str, Any]],
         operator_id: str,
+        changed_players: Optional[list] = None,
     ) -> Tuple[int, List[str], List[str]]:
         """批量录入积分和道具。所有更新在一个事务内完成。
 
         返回 (成功人数, 成功详情列表, 跳过玩家名列表)。
+        changed_players：可选列表；积分确有变化时把更新后的 Player append 进去，
+        供指令层在事务提交后同步群名片（返回值保持 3 元组不变）。
         """
         success_count = 0
         success_details = []
         skipped = []
+        if changed_players is None:
+            changed_players = []
 
         try:
             # 整个批次一个事务：中途失败整体回滚，且块内不会被别的命令提交掉半步
@@ -844,7 +849,8 @@ class LadderService:
                         continue
 
                     # Update scores (without individual commit — deferred to end of batch)
-                    if ladder_delta != 0 or pilgrimage_delta != 0:
+                    scores_changed = ladder_delta != 0 or pilgrimage_delta != 0
+                    if scores_changed:
                         updated = await self.db.update_scores(
                             group_id, player.player_id,
                             ladder_delta, pilgrimage_delta,
@@ -914,6 +920,10 @@ class LadderService:
                     # 全是被拒道具时也要留一行：否则玩家看不到"为什么没收到"
                     if updated or item_details or item_rejected or faith_applied or faith_note:
                         success_count += 1
+                        if scores_changed:
+                            # 同一玩家整批多次出现时按顺序都记下，调用方按 player_id
+                            # 去重并取最后一份（那才是事务提交后的最终分数）
+                            changed_players.append(updated)
                         parts = []
                         if ladder_delta != 0 or pilgrimage_delta != 0:
                             ladder_str = f"+{ladder_delta}" if ladder_delta >= 0 else str(ladder_delta)
@@ -936,6 +946,8 @@ class LadderService:
 
         except Exception as e:
             logger.error(f"Batch update failed, rolling back: {e}")
+            # 事务回滚后这些更新快照已失效，不能拿去同步群名片
+            changed_players.clear()
             # 返回空的 skipped：调用方据此区分「事务失败」与「玩家全都不存在」
             # （后者会带回具体名字）。此前把所有人塞进 skipped，界面上会被误报成
             # 「以下玩家不存在，已跳过」，掩盖了真正的数据库错误。

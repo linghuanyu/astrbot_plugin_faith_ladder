@@ -53,6 +53,19 @@ class TestFeatureDecision:
         host = _host()
         assert await host._gate(_Event(), action) == (False, None)
 
+    def test_lottery_actions_share_feature_switch(self):
+        """抽奖与分解都归 feature_lottery_enabled；旧的 "lottery" 键已拆分。"""
+        assert ACTION_FEATURE["lottery_draw"] == "feature_lottery_enabled"
+        assert ACTION_FEATURE["lottery_decompose"] == "feature_lottery_enabled"
+        assert "lottery" not in ACTION_FEATURE
+
+    async def test_lottery_actions_silent_when_feature_off(self):
+        host = _host(feature_lottery_enabled=False)
+        for action in ("lottery_draw", "lottery_decompose"):
+            event = _Event()
+            assert await host._gate(event, action) == (True, None)
+            assert event.stopped is True
+
     async def test_unrelated_action_is_not_affected(self):
         """关掉赠送不影响录入积分（None 动作不查开关）。"""
         host = _host(feature_gift_enabled=False)

@@ -322,7 +322,7 @@ class LotteryService:
             result["error"] = f"未知信仰：{faith}"
             return result
         if grade not in constants.LOTTERY_POOL_PER_FAITH:
-            result["error"] = f"未知等级：{grade}（仅支持 A/B/C）"
+            result["error"] = f"未知等级：{grade}"
             return result
 
         data, state = self._load_pool_data()
@@ -522,7 +522,9 @@ class LotteryService:
             if status != "ok":
                 return LotteryOutcome(
                     False, "insufficient",
-                    messages.INSUFFICIENT_POINTS.format(cost=cost, balance=balance or 0),
+                    messages.INSUFFICIENT_POINTS.format(
+                        name=player_name, cost=cost, balance=balance or 0
+                    ),
                     balance=balance,
                 )
 
@@ -606,7 +608,7 @@ class LotteryService:
                 rate_notice = messages.format_group_rate_notice(steps_after)
 
             reply = self._format_draw_reply(
-                count, cost, balance_after, draws, forced_count,
+                player_name, count, cost, balance_after, draws, forced_count,
                 converted_total, applied if converted_total else 0,
                 rate_notice,
             )
@@ -641,14 +643,14 @@ class LotteryService:
             )
 
     def _format_draw_reply(
-        self, count: int, cost: int, balance: int,
+        self, player_name: str, count: int, cost: int, balance: int,
         draws: List[LotteryDraw], forced: int,
         converted_total: int, applied: int,
         rate_notice: str = "",
     ) -> str:
         title = "单抽" if count == 1 else "十连"
         lines = [
-            f"【道具抽奖 · {title}】",
+            f"【道具抽奖 · {title}】{player_name}",
             f"消耗 {cost} 信仰点（余额 {balance}）",
         ]
         if converted_total and applied != converted_total:
@@ -979,7 +981,9 @@ class LotteryService:
             if status == "insufficient":
                 return LotteryOutcome(
                     False, "insufficient",
-                    messages.INSUFFICIENT_POINTS.format(cost=amount, balance=balance or 0),
+                    messages.INSUFFICIENT_POINTS.format(
+                        name=player_name, cost=amount, balance=balance or 0
+                    ),
                     balance=balance,
                 )
             if status == "limit":

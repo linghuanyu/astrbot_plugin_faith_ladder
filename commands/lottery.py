@@ -79,17 +79,19 @@ class LotteryCommandsMixin:
         # （诸神自己不需要有玩家记录）。
         args = self._lottery_args(event, "道具抽奖", "抽奖", "lottery")
         parts = args.split(None, 1)
-        if parts and parts[0] == "记录":
+        is_record = bool(parts and parts[0] == "记录")
+        if not is_record:
+            blocked, gate_msg = await self._gate(event, "lottery_draw")
+            if blocked:
+                if gate_msg:
+                    yield event.plain_result(gate_msg)
+                return
+        else:
             record_target = parts[1] if len(parts) > 1 else ""
             async for result in self._lottery_record_impl(event, record_target):
                 yield result
             return
 
-        blocked, gate_msg = await self._gate(event, "lottery")
-        if blocked:
-            if gate_msg:
-                yield event.plain_result(gate_msg)
-            return
         group_id = self._lottery_group_id(event)
         player = await self._resolve_self_player(event)
         if not player:
@@ -202,9 +204,11 @@ class LotteryCommandsMixin:
             yield event.plain_result("读取抽奖记录失败，请稍后再试。")
             return
         if not rows:
-            yield event.plain_result(messages.RECORD_EMPTY)
+            yield event.plain_result(f"{target.player_name} 暂无抽奖记录。")
         else:
-            yield event.plain_result(messages.format_record(rows[0]))
+            yield event.plain_result(
+                messages.format_record(rows[0], target.player_name)
+            )
 
     async def _resolve_record_target(
         self, event: "AstrMessageEvent", group_id: str, record_target: str
@@ -402,7 +406,7 @@ class LotteryCommandsMixin:
     # ── 道具分解 ──
 
     async def _lottery_decompose_impl(self, event: "AstrMessageEvent"):
-        blocked, gate_msg = await self._gate(event, "lottery")
+        blocked, gate_msg = await self._gate(event, "lottery_decompose")
         if blocked:
             if gate_msg:
                 yield event.plain_result(gate_msg)

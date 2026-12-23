@@ -109,12 +109,24 @@ class _MessageObj:
         self.group_id = group_id
 
 
+class _RealHostMessageObj:
+    """真实 AstrBot 宿主形态：MessageMember 没有 role，角色在 raw_message.sender 里。"""
+
+    def __init__(self, role, group_id):
+        self.group_id = group_id
+        self.sender = type("Sender", (), {"user_id": "555"})()
+        self.raw_message = {"sender": {"role": role}, "post_type": "message"}
+
+
 class _Event:
     """main.py 判定所需的最小事件：发送者 / 群角色 / 群号 / 命令文本。"""
 
-    def __init__(self, sender_id="10001", role="member", group_id="100", text=""):
+    def __init__(self, sender_id="10001", role="member", group_id="100", text="",
+                 real_host=False):
         self._sender_id = sender_id
-        self.message_obj = _MessageObj(role, group_id)
+        self.message_obj = (
+            _RealHostMessageObj(role, group_id) if real_host else _MessageObj(role, group_id)
+        )
         self.message_str = text
 
     def get_sender_id(self):
@@ -160,6 +172,15 @@ class TestRoleBoundary:
         assert plugin._is_group_staff(_Event(sender_id="999", role="member")) is True
         assert plugin._is_group_staff(_Event(sender_id="555", role="owner")) is True
         assert plugin._is_group_staff(_Event(sender_id="555", role="member")) is False
+
+    def test_group_moderator_detection_from_real_host_raw_message(self, plugin):
+        """真实宿主 MessageMember 没有 role，角色在 raw_message.sender.role。"""
+        assert plugin._is_group_moderator(_Event(role="owner", real_host=True)) is True
+        assert plugin._is_group_moderator(_Event(role="admin", real_host=True)) is True
+        assert plugin._is_group_moderator(_Event(role="member", real_host=True)) is False
+
+    async def test_god_tier_accepts_real_host_group_owner(self, plugin):
+        assert await plugin._check_perm(_Event(sender_id="555", role="owner", real_host=True)) is True
 
 
 class TestManagementGatesRejectGroupRoles:

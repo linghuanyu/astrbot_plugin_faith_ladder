@@ -185,3 +185,48 @@ class TestPendingGiftSemantics:
         assert sum(1 for ok, _, _, _ in results if ok) == 1
         items = await service.db.get_player_items("g1", "u1")
         assert items == [] or items[0]["quantity"] == 0
+
+
+class TestConciseGiftMessages:
+    """赠送提示/校验断言简略：保留关键词，不再冗长解释。"""
+
+    @pytest.fixture
+    async def service(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = DatabaseManager(Path(tmpdir))
+            await db.initialize()
+            svc = LadderService(db)
+            yield svc
+            await db.close()
+
+    @pytest.mark.asyncio
+    async def test_settle_without_pending_uses_concise_text(self, service):
+        code, message = await service.gifts.settle(
+            "g1", "u2", "gone-gift-id", "accept"
+        )
+        assert code == "stale"
+        assert message == "没有待处理的赠送。"
+
+    @pytest.mark.asyncio
+    async def test_ungraded_message_is_concise(self, service):
+        await service.db.upsert_player("g1", "u1", "Alice")
+        await service.db.upsert_player("g1", "u2", "Bob")
+        await service.db.add_item("g1", "u1", "铁剑", 1, grade=None)
+        out = await service.gifts.send_gift(
+            "g1", "u1", "Alice", "u2", "Bob", "铁剑", 1
+        )
+        assert out.ok is False and out.code == "ungraded"
+        assert out.message == "铁剑 无有效等级，不能赠送。"
+        assert "等级" in out.message
+
+    @pytest.mark.asyncio
+    async def test_insufficient_points_message_is_concise(self, service):
+        await service.db.upsert_player("g1", "u1", "Alice")
+        await service.db.upsert_player("g1", "u2", "Bob")
+        await service.db.add_item("g1", "u1", "铁剑", 1, grade="C")
+        out = await service.gifts.send_gift(
+            "g1", "u1", "Alice", "u2", "Bob", "铁剑（C级）", 1
+        )
+        assert out.ok is False and out.code == "insufficient_points"
+        assert out.message == "信仰点不足：需 10，当前 0。"
+        assert "不足" in out.message

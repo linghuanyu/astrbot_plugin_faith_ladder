@@ -90,7 +90,7 @@ except ImportError as e:
     "astrbot_plugin_faith_ladder",
     "custom",
     "双积分排名插件，登神之路+觐见之梯双榜展示，支持弃誓/立誓系统、批量录入、道具储物空间与赠送（手续费）、全群累计抽奖概率与诸神管理、祈愿试炼组队、QQ群管指令，文案取《诸神愚戏》原文用词，适用于社群活动积分管理。仅支持群聊使用。",
-    "4.2.0"
+    "4.3.0"
 )
 class FaithLadderPlugin(
     ScoreboardCommandsMixin,
@@ -163,6 +163,8 @@ class FaithLadderPlugin(
             # 群访问控制/功能开关与插件侧共用同一个闸门
             gate_fn=self._gate,
             drop_member_fn=self.wish_service.drop_absent_member,
+            # 白名单（诸神）保护：白名单成员不可被禁言或踢出
+            is_whitelisted_fn=self.db_manager.is_whitelisted,
         )
 
         # 祷词触发缓存
@@ -293,21 +295,11 @@ class FaithLadderPlugin(
         )
         await self._scheduler.start()
 
-        # 注册群成员变动监听（白名单自动同步 + 祈愿试炼的退群移出）
-        # 注意：不同 AstrBot 版本的 Context 不一定提供 register_event_handler。
-        # 缺失时此前是静默跳过（连日志都没有），表现为「自动白名单看似开着却从不同步」，
-        # 因此这里显式告警，方便判断该功能是否真的生效。
-        try:
-            if hasattr(self.context, 'register_event_handler'):
-                self.context.register_event_handler(self.on_group_member_change)
-                logger.info("[AutoWhitelist] 群成员变动监听已注册")
-            else:
-                logger.warning(
-                    "[AutoWhitelist] 当前 AstrBot 版本不支持 register_event_handler，"
-                    "群成员加入/退出不会自动同步白名单；可用「同步白名单」命令手动同步"
-                )
-        except Exception as e:
-            logger.warning(f"[AutoWhitelist] 事件监听注册失败（可用'同步白名单'命令手动同步）: {e}")
+        # 群成员变动监听（白名单自动同步 + 祈愿试炼的退群移出）通过
+        # @filter.event_message_type(filter.EventMessageType.ALL) 注册：
+        # AstrBot 的 Context 没有 register_event_handler，事件监听只能走装饰器；
+        # 该过滤器不要求唤醒，notice 事件粒度的群成员变动也能进入处理器。
+        logger.info("[AutoWhitelist] 群成员变动监听已通过事件过滤器注册")
 
         logger.info("FaithLadder plugin initialized")
 
@@ -394,10 +386,28 @@ class FaithLadderPlugin(
         return self.permission_service.is_admin(str(event.get_sender_id()))
 
     def _is_group_moderator(self, event: AstrMessageEvent) -> bool:
-        """是否为该群的群主/群管理员（QQ 群角色）。"""
+        """是否为该群的群主/群管理员（QQ 群角色）。
+
+        真实宿主里 `MessageMember` 没有 `role` 字段；OneBot v11 的发送者角色在
+        `message_obj.raw_message["sender"]["role"]`（Event 是 dict 子类，attribute
+        访问同样可用）。优先读它，取不到再回退 `sender.role`（兼容测试桩/旧适配器）。
+        """
         try:
-            if hasattr(event, 'message_obj') and hasattr(event.message_obj, 'sender'):
-                return event.message_obj.sender.role in ('admin', 'owner')
+            message_obj = getattr(event, 'message_obj', None)
+            if message_obj is None:
+                return False
+            raw = getattr(message_obj, 'raw_message', None)
+            sender = None
+            if isinstance(raw, dict):
+                sender = raw.get('sender')
+            elif raw is not None:
+                sender = getattr(raw, 'sender', None)
+            if sender is not None:
+                role = sender.get('role') if isinstance(sender, dict) else getattr(sender, 'role', None)
+                if role:
+                    return role in ('admin', 'owner')
+            if hasattr(message_obj, 'sender'):
+                return message_obj.sender.role in ('admin', 'owner')
         except (AttributeError, TypeError):
             pass
         return False
@@ -738,10 +748,9 @@ class FaithLadderPlugin(
             yield result
 
 
+    @filter.event_message_type(filter.EventMessageType.ALL)
     async def on_group_member_change(self, event: AstrMessageEvent):
-        """监听群成员变动事件，自动同步白名单。
-        需要在 initialize() 中注册到事件总线。
-        """
+        """监听群成员变动事件，自动同步白名单（由事件类型过滤器全局注册）。"""
         return await self._group_member_change_impl(event)
 
     # === 状态 ===

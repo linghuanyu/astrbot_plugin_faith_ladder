@@ -83,7 +83,7 @@ class GiftService:
                 if pending:
                     return GiftSendOutcome(
                         False, "pending_exists",
-                        f"{receiver_name} 有未处理的赠送，请先接受或拒绝后再发起新的赠送。",
+                        f"{receiver_name} 有待处理赠送，请先接受或拒绝。",
                     )
 
                 # 同名多等级又没写等级：不让 _pick_item_row 静默选一行（尤其是
@@ -114,7 +114,7 @@ class GiftService:
                 if unit_cost is None:
                     raise _GiftAbort(
                         "ungraded",
-                        f"{base_name} 没有有效等级，不能赠送；请先由诸神定级。",
+                        f"{base_name} 无有效等级，不能赠送。",
                     )
                 cost = unit_cost * quantity
                 status, balance = await self.db.update_faith_points(
@@ -130,7 +130,7 @@ class GiftService:
                 if status != "ok":
                     raise _GiftAbort(
                         "insufficient_points",
-                        f"信仰点不足：赠送手续费需要 {cost}，当前 {balance or 0}。",
+                        f"信仰点不足：需 {cost}，当前 {balance or 0}。",
                     )
 
                 items_json = json.dumps({
@@ -146,7 +146,7 @@ class GiftService:
                     # 并发下另一笔赠送抢先落库：连同已经扣掉的点数和道具一起回滚。
                     raise _GiftAbort(
                         "pending_exists",
-                        f"{receiver_name} 有未处理的赠送，道具与信仰点已退回。",
+                        f"{receiver_name} 有待处理赠送，道具与信仰点已退回。",
                     )
 
                 return GiftSendOutcome(
@@ -172,7 +172,7 @@ class GiftService:
         async with self.db.transaction():
             gift = await self.db.get_pending_gift(group_id, receiver_id)
             if not gift or gift['gift_id'] != gift_id:
-                return 'stale', '没有待处理的赠送（或赠送已被处理）。'
+                return 'stale', '没有待处理的赠送。'
             if self._expired(gift, max_age_seconds):
                 action = 'timeout'
             elif action == 'timeout':
@@ -181,7 +181,7 @@ class GiftService:
             # 不依赖身份解析；若一并拦下，隔离群的 pending 会永久冻结、道具和
             # 手续费都退不回去（命令和删号在该群也都被禁用）。
             if action != 'timeout' and self.db.identity_blocked(group_id):
-                return 'stale', '没有待处理的赠送（或赠送已被处理）。'
+                return 'stale', '没有待处理的赠送。'
             items = gift['items']
             name, grade, qty = items['item_name'], items.get('grade'), items['quantity']
             display = format_item_display(name, grade, qty)
@@ -215,7 +215,7 @@ class GiftService:
                 if action == 'reject':
                     message = f'已拒绝 {sender} 的赠送，{display} 已退回'
                 elif action == 'timeout':
-                    message = f"⏰ 赠送超时自动退回：{sender} → {gift['receiver_name']} 的 {display} 已退回发送方"
+                    message = f"赠送超时自动退回：{sender} → {gift['receiver_name']} 的 {display} 已退回发送方"
             if not await self.db.delete_pending_gift(group_id, receiver_id, gift_id):
                 raise RuntimeError('赠送记录变动，取消本次结算')
             return action, message

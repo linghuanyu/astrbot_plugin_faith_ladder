@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from astrbot.api.event import AstrMessageEvent
 
 from astrbot_plugin_faith_ladder import constants
+from astrbot_plugin_faith_ladder.commands.shared import sync_group_card
 from astrbot_plugin_faith_ladder.text_utils import PRAYER_NORMALIZE_RE
 from astrbot_plugin_faith_ladder.message_formatter import format_prayer_trigger
 from astrbot_plugin_faith_ladder.messages import CMD_NAMES, GOD_PRAISE
@@ -133,6 +134,13 @@ class PrayerCommandsMixin:
             return
         player, display_delta, is_crit, streak = result
         self.ladder_service.invalidate_leaderboard_cache(group_id)
+
+        # 分数已提交：_settle_prayer 返回的 player 是更新前的旧快照，必须按 QQ
+        # 重新读取最新记录再同步群名片；没开计分或本次变化为 0 时不必多打一次接口。
+        if self._cfg("prayer_score_enabled") and display_delta != 0:
+            latest = await self.db_manager.get_player_by_qq(group_id, sender_id)
+            if latest is not None:
+                await sync_group_card(self, event, group_id, latest)
 
         # 15. 回复群消息 + 阻止 AI 也响应祷词（显示随机结果）
         msg = format_prayer_trigger(

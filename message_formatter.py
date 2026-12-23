@@ -214,18 +214,16 @@ def format_help(config: dict, *, is_god: bool = True) -> str:
     if is_god:
         player_admin_section = (
             f"[玩家管理] (诸神权限)\n"
-            f"{cmd_register} @用户 [姓名] [命途] [职业] [分] [分] - 录入新信徒（@可自动提取名片信息）\n"
-            f"{cmd_register} <姓名> <命途> <职业> [分] [分] - 或手动指定全部参数\n"
-            f"  名片支持具体职业（如 酋长/织命师），系统自动识别对应命途和普通职业\n"
+            f"{cmd_register} @用户 [姓名] [命途] [职业] [分] [分] - 录入新信徒（必须 @，自动提取名片信息）\n"
             f"{cmd_register_faith} - 凭自己的群名片自助录入（冷却 {player_cd}s）\n"
-            f"{cmd_class} <玩家名> <职业> - 更改玩家职业\n"
-            f"{cmd_take_oath} <玩家名> <命途> - 为玩家选择信仰\n"
+            f"{cmd_class} <玩家名> <职业> - 更改玩家职业（或 {cmd_class} @用户 <职业>）\n"
+            f"{cmd_take_oath} <玩家名> <命途> - 为玩家选择信仰（也可 @用户）\n"
             f"  职业: {classes_str} | 命途: {faiths_str}\n"
         )
     else:
         player_admin_section = (
             f"[玩家]\n"
-            f"{cmd_register_faith} - 凭自己的群名片自助录入（分数取初始值；冷却 {player_cd}s）\n"
+            f"{cmd_register_faith} - 凭自己的群名片自助录入（冷却 {player_cd}s）\n"
             f"  职业: {classes_str} | 命途: {faiths_str}\n"
         )
 
@@ -287,13 +285,13 @@ def format_help(config: dict, *, is_god: bool = True) -> str:
     wish_section = (
         f"[祈愿试炼]（组队/加入/退出/我的/随机需先绑定QQ；需在本群开启 wish_groups；各指令独立冷却 {interaction_cd}s）\n"
         f"祈愿 - 本群招募中的队伍与当天的名额\n"
-        f"祈愿组队 [人数] - 开一支队伍并自动入座（默认 {constants.WISH_DEFAULT_CAPACITY} 人，最多 {constants.WISH_MAX_CAPACITY} 人；队名由系统生成）\n"
+        f"祈愿组队 [人数] - 开一支队伍（默认 {constants.WISH_DEFAULT_CAPACITY} 人，最多 {constants.WISH_MAX_CAPACITY} 人；队名由系统生成）\n"
         f"祈愿加入 [队名] - 加入队伍（省略队名则进最缺人的一支）\n"
         f"祈愿退出 - 退出自己的队伍（队长退出即解散）\n"
         f"祈愿我的 - 查看我的队伍与成员\n"
         f"祈愿随机 - 把自己补进最缺人的一支队伍\n"
-        f"  满员自动发车：全员获得以队名命名的状态，持续 {constants.WISH_STATUS_DAYS} 天\n"
-        f"  名额按队名里的日期算（发起日 +{constants.WISH_STATUS_DAYS} 天），一周的名额表见配置 wish_weekly_limits\n"
+        f"满员自动发车：全员获得以队名命名的状态，持续 {constants.WISH_STATUS_DAYS} 天\n"
+        f"名额按队名里的日期算（发起日 +{constants.WISH_STATUS_DAYS} 天），一周的名额表见配置 wish_weekly_limits\n"
     )
     if is_god:
         wish_section += (
@@ -312,7 +310,7 @@ def format_help(config: dict, *, is_god: bool = True) -> str:
             f"[积分管理] (诸神权限)\n"
             f"{cmd_add} <玩家名> <登神之路分变化> <觐见梯变化>\n"
             f"{cmd_batch} - 粘贴结算文本批量录入积分和道具\n"
-            f"  {cmd_batch} 确认 - 紧凑格式（每行：玩家名 [道具] 天梯分 觐见分 [信仰点100]）先预览，确认后才录入\n"
+            f"{cmd_batch} 确认 - 紧凑格式（每行：玩家名 [道具] 天梯分 觐见分 [信仰点100]）先预览，确认后才录入\n"
             f"{cmd_abandon_oath} <玩家名> [新命途] - 标记背誓者\n"
         ), True),
         (None, inventory_section, False),
@@ -324,7 +322,7 @@ def format_help(config: dict, *, is_god: bool = True) -> str:
         ), True),
         (None, (
             f"[状态] (诸神权限)\n"
-            f"添加状态 <玩家名> <状态名> <天数> [阻断=祷词,赠送] - 添加状态（可禁止该玩家使用指定功能）\n"
+            f"添加状态 <玩家名> <状态名> <天数> [阻断=祷词,赠送] - 添加状态（可禁止该玩家使用指定功能；可选：祷词/赠送/接受赠送/拒绝赠送/查询/储物空间/祈愿/抽奖/分解）\n"
             f"移除状态 <玩家名> <状态名> - 移除指定状态\n"
             f"清除状态 <玩家名> - 清除所有状态\n"
             f"重命名状态 <玩家名> <旧状态名> <新状态名> - 改名（目标名已存在则合并，到期取更晚的）\n"
@@ -339,7 +337,6 @@ def format_help(config: dict, *, is_god: bool = True) -> str:
             f"撤回 - 撤回引用消息\n"
             f"全员禁 / 全员解 - 全员禁言开关\n"
             f"设置精华 / 移除精华 - 精华消息管理（引用消息）\n"
-            f"  保护: 群主和管理员不可被禁言/踢出\n"
         ), True),
         (None, (
             f"[管理] (管理员权限)\n"
@@ -381,13 +378,13 @@ def format_gift_request(
     from astrbot_plugin_faith_ladder.item_utils import format_item_display
     display = format_item_display(item_name, grade, quantity)
     cost_line = (
-        f"\n手续费：{point_cost} 信仰点（不退还）"
+        f"\n手续费：{point_cost} 信仰点"
         if point_cost is not None else ""
     )
     return (
-        f"{sender_name} 将 {display} 递向 {receiver_name}\n"
-        f"接收方发送「接受道具」接受\n"
-        f"接收方发送「拒绝道具」拒绝"
+        f"{sender_name} 将 {display} 给予 {receiver_name}\n"
+        f"发送「/接受道具」接受\n"
+        f"发送「/拒绝道具」拒绝"
         f"{cost_line}"
     )
 

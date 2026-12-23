@@ -19,6 +19,9 @@ from astrbot_plugin_faith_ladder.text_utils import (
 
 from astrbot_plugin_faith_ladder import constants
 from astrbot_plugin_faith_ladder.cooldown import cooldown_check
+from astrbot_plugin_faith_ladder.commands.shared import (
+    resolve_at_target, sync_group_card,
+)
 from astrbot_plugin_faith_ladder.messages import (
     FAITH_REGISTER_COOLDOWN_MSG, OATH_COOLDOWN_MSG, PERMISSION_DENIED,
     PLAYER_NOT_FOUND,
@@ -159,12 +162,20 @@ class PlayerCommandsMixin:
             yield event.plain_result(PERMISSION_DENIED["god_only"])
             return
 
+        # 录入必须 @ 目标成员：不再支持手动输入姓名录入（弱身份、易录错人）。
+        # 放在参数解析之前：没有 @ 时连参数都不解析，直接回用法。
+        at_user_id = await self._get_at_user_id(event)
+        if not at_user_id:
+            yield event.plain_result(
+                "用法：录入玩家 @用户 [姓名] [命途] [职业] [分] [分]\n"
+                "请 @ 要录入的群成员（不再支持手动输入姓名录入）。"
+            )
+            return
+
         args = self._get_args(event, "录入玩家")
         if not args:
             args = self._get_args(event, "register") or self._get_args(event, "添加玩家")
 
-        # 检查是否有 @ 用户
-        at_user_id = await self._get_at_user_id(event)
         auto_faith = None
         auto_class = None
         auto_name = None
@@ -173,23 +184,22 @@ class PlayerCommandsMixin:
         card_source = "未读到"
         card_read_error = None
 
-        if at_user_id:
-            # 群名片可能被协议端缓存成旧版本（玩家刚改完名片就来录入）。这里不是
-            # 简单读一次接口：no_cache 新读 → At 原文 → 成员列表，按字段合并。
-            card, card_source, parsed, card_read_error = await self._fetch_member_card(
-                event, group_id, at_user_id
+        # 群名片可能被协议端缓存成旧版本（玩家刚改完名片就来录入）。这里不是
+        # 简单读一次接口：no_cache 新读 → At 原文 → 成员列表，按字段合并。
+        card, card_source, parsed, card_read_error = await self._fetch_member_card(
+            event, group_id, at_user_id
+        )
+        auto_faith = parsed["faith"]
+        auto_class = parsed["class_"]
+        auto_name = parsed["player_name"]
+        auto_specific_faith = parsed["specific_faith"]
+        if card_read_error is not None:
+            # 不再静默：取不到名片时下面只会报"缺少必要参数"，看不出真正原因
+            # （机器人没有查看群成员的权限、对方已退群、适配器接口异常）
+            logger.warning(
+                f"[Register] 读取群成员信息失败 group={group_id} qq={at_user_id}: "
+                f"{card_read_error}（已尝试 At 原文/成员列表兜底，名片={card or '空'}）"
             )
-            auto_faith = parsed["faith"]
-            auto_class = parsed["class_"]
-            auto_name = parsed["player_name"]
-            auto_specific_faith = parsed["specific_faith"]
-            if card_read_error is not None:
-                # 不再静默：取不到名片时下面只会报"缺少必要参数"，看不出真正原因
-                # （机器人没有查看群成员的权限、对方已退群、适配器接口异常）
-                logger.warning(
-                    f"[Register] 读取群成员信息失败 group={group_id} qq={at_user_id}: "
-                    f"{card_read_error}（已尝试 At 原文/成员列表兜底，名片={card or '空'}）"
-                )
 
         # 从参数文本中提取显式值
         # args 来自 _get_args()，@ 提及已在那边整段剥掉：适配器把**整张名片**拼成
@@ -291,14 +301,10 @@ class PlayerCommandsMixin:
             )
             # 「补一次即可」示例：已知的照原样填上，缺的留 <占位>，让诸神能直接照抄
             # （此前只列缺失项与可选值，补写时还得自己拼命令）。
-            sample_tokens = []
-            if at_user_id:
-                # @ 录入时名字默认取名片，缺了才要补
-                sample_tokens.append("@用户")
-                if not player_name:
-                    sample_tokens.append("<姓名>")
-            else:
-                sample_tokens.append(player_name or "<姓名>")
+            # 录入必带 @：名字默认取名片，缺了才要补
+            sample_tokens = ["@用户"]
+            if not player_name:
+                sample_tokens.append("<姓名>")
             if not faith_name:
                 sample_tokens.append("<命途>")
             if not class_name:
@@ -306,20 +312,19 @@ class PlayerCommandsMixin:
             sample = "录入玩家 " + " ".join(sample_tokens)
 
             auto_info = ""
-            if at_user_id:
-                if card_read_error is not None:
-                    auto_info = (
-                        f"\n未能读取被 @ 用户的群名片（{card_read_error}）："
-                        "可能是机器人没有查看群成员的权限，或对方已不在群内。"
-                    )
-                # 把原始名片与来源一并回显：下次失败时，回复本身就是证据
-                # （能区分"名片没写全"和"机器人读到旧缓存"）。
-                auto_info += (
-                    f"\n机器人读到的名片：「{card or '（空）'}」（来源：{card_source}）\n"
-                    f"从名片自动提取: 姓名={auto_name or '?'}, "
-                    f"信仰={auto_specific_faith or auto_faith or '?'}, "
-                    f"命途={auto_faith or '?'}, 职业={auto_class or '?'}"
+            if card_read_error is not None:
+                auto_info = (
+                    f"\n未能读取被 @ 用户的群名片（{card_read_error}）："
+                    "可能是机器人没有查看群成员的权限，或对方已不在群内。"
                 )
+            # 把原始名片与来源一并回显：下次失败时，回复本身就是证据
+            # （能区分"名片没写全"和"机器人读到旧缓存"）。
+            auto_info += (
+                f"\n机器人读到的名片：「{card or '（空）'}」（来源：{card_source}）\n"
+                f"从名片自动提取: 姓名={auto_name or '?'}, "
+                f"信仰={auto_specific_faith or auto_faith or '?'}, "
+                f"命途={auto_faith or '?'}, 职业={auto_class or '?'}"
+            )
             yield event.plain_result(
                 f"缺少必要参数: {', '.join(errors)}\n"
                 f"补一次即可（把 <…> 换成实际值）：{sample}\n"
@@ -357,9 +362,8 @@ class PlayerCommandsMixin:
             yield event.plain_result(f"玩家 {player_name} 已存在。")
             return
 
-        # 直接注册玩家
-        # @ 路径：绑定被录入者的 QQ；无 @ 路径：不自动绑定（避免诸神录入者自己的 QQ 被占用）
-        qq_to_bind = at_user_id if at_user_id else None
+        # 直接注册玩家：@ 路径恒绑定被录入者的 QQ（无 @ 路径已在入口处拒绝）
+        qq_to_bind = at_user_id
         success, message = await self.ladder_service.register_player(
             group_id, player_name, faith_name, class_name,
             ladder_score, pilgrimage_score, user_id,
@@ -368,21 +372,18 @@ class PlayerCommandsMixin:
             specific_faith=specific_faith,
         )
 
-        # 回复统一：注册结果（玩家名/职业/信仰/分数/信仰文案）两条路径都要给出，
-        # 成功时尽量 @ 到被录入的人 —— @ 录入用 @ 的 QQ（同时绑定），无 @ 录入时
-        # 按玩家名在群成员里找唯一匹配（找不到/有歧义就不 @，退回纯文本）。
+        if success:
+            # 分数落库已提交：按最新记录同步被录入者的群名片（失败只记日志）
+            synced = await self.db_manager.get_player_by_name(group_id, player_name)
+            await sync_group_card(self, event, group_id, synced)
+
+        # 回复统一：注册结果（玩家名/职业/信仰/分数/信仰文案），成功时 @ 被录入的人。
         # 曾在此拼过「（对应群名片：X，QQ: Y）」与「已自动绑定你的 QQ」，按需求去掉；
         # 后者依赖的"祷词确认后取消录入"机制早已移除，那句后果本就不成立。
-        notify_qq = at_user_id
-        if success and not notify_qq:
-            member = await self._find_member_by_name(event, player_name)
-            if member:
-                notify_qq = str(member.get("user_id") or "")
-
-        if success and notify_qq and notify_qq.isdigit():
+        if success and at_user_id and at_user_id.isdigit():
             from astrbot.core.message.components import At, Plain
             yield event.chain_result([
-                At(qq=int(notify_qq)),
+                At(qq=int(at_user_id)),
                 Plain(text=f" {message}")
             ])
         else:
@@ -526,6 +527,9 @@ class PlayerCommandsMixin:
             f"[SelfRegister] 自助录入成功 group={group_id} qq={user_id} "
             f"name={player_name} faith={faith_name} class={class_name}"
         )
+        # 落库已提交：按最新记录把名片统一成插件格式（失败只记日志）
+        synced = await self.db_manager.get_player_by_name(group_id, player_name)
+        await sync_group_card(self, event, group_id, synced)
         from astrbot.core.message.components import At, Plain
         yield event.chain_result([
             At(qq=int(user_id)),
@@ -680,16 +684,32 @@ class PlayerCommandsMixin:
         if not args:
             args = self._get_args(event, "setclass") or self._get_args(event, "改职业")
 
-        parts = args.split()
-        if len(parts) != 2:
-            yield event.plain_result(
-                f"用法：设置职业 <玩家名> <职业>\n"
-                f"可选职业: {'/'.join(VALID_CLASSES)}"
-            )
+        # @ 目标支持：_get_args 已剥掉 @ 文本，@ 后只剩职业 token
+        has_at, at_player, at_error = await resolve_at_target(self, event, group_id)
+        if at_error:
+            yield event.plain_result(at_error)
             return
 
-        target_name, class_name = parts
-        target_player = await self.db_manager.get_player_by_name(group_id, target_name)
+        parts = args.split()
+        if has_at:
+            if len(parts) != 1:
+                yield event.plain_result(
+                    f"用法：设置职业 @玩家 <职业>\n"
+                    f"可选职业: {'/'.join(VALID_CLASSES)}"
+                )
+                return
+            target_name = at_player.player_name
+            class_name = parts[0]
+            target_player = at_player
+        else:
+            if len(parts) != 2:
+                yield event.plain_result(
+                    f"用法：设置职业 <玩家名> <职业>\n"
+                    f"可选职业: {'/'.join(VALID_CLASSES)}"
+                )
+                return
+            target_name, class_name = parts
+            target_player = await self.db_manager.get_player_by_name(group_id, target_name)
         if not target_player:
             yield event.plain_result(PLAYER_NOT_FOUND.format(name=target_name))
             return
@@ -729,15 +749,30 @@ class PlayerCommandsMixin:
         if not args:
             args = self._get_args(event, "takeoath") or self._get_args(event, "立约")
 
-        parts = args.split()
-        if len(parts) != 2:
-            yield event.plain_result(
-                f"用法：立誓 <玩家名> <命途>\n"
-                f"可选命途: {'/'.join(VALID_PATHS)}"
-            )
+        # @ 目标支持：_get_args 已剥掉 @ 文本，@ 后只剩命途 token
+        has_at, at_player, at_error = await resolve_at_target(self, event, group_id)
+        if at_error:
+            yield event.plain_result(at_error)
             return
 
-        target_name, faith_name = parts
+        parts = args.split()
+        if has_at:
+            if len(parts) != 1:
+                yield event.plain_result(
+                    f"用法：立誓 @玩家 <命途>\n"
+                    f"可选命途: {'/'.join(VALID_PATHS)}"
+                )
+                return
+            target_name = at_player.player_name
+            faith_name = parts[0]
+        else:
+            if len(parts) != 2:
+                yield event.plain_result(
+                    f"用法：立誓 <玩家名> <命途>\n"
+                    f"可选命途: {'/'.join(VALID_PATHS)}"
+                )
+                return
+            target_name, faith_name = parts
         # 冷却只在实际执行成功后才占用：服务层可能因"玩家不存在/命途非法"而失败，
         # 那种情况下不该让用户白白等 600 秒
         success, message = await self.ladder_service.set_faith(group_id, target_name, faith_name)
@@ -775,17 +810,33 @@ class PlayerCommandsMixin:
         if not args:
             args = self._get_args(event, "abandoath")
 
-        parts = args.split()
-        if not parts or len(parts) > 2:
-            yield event.plain_result(
-                f"用法：弃誓 <玩家名> [新信仰]\n"
-                f"示例：弃誓 张三\n"
-                f"      弃誓 张三 文明"
-            )
+        # @ 目标支持：_get_args 已剥掉 @ 文本，@ 后只剩可选的新命途 token
+        has_at, at_player, at_error = await resolve_at_target(self, event, group_id)
+        if at_error:
+            yield event.plain_result(at_error)
             return
 
-        target_name = parts[0]
-        new_faith = parts[1] if len(parts) > 1 else None
+        parts = args.split()
+        if has_at:
+            if len(parts) > 1:
+                yield event.plain_result(
+                    f"用法：弃誓 @玩家 [新信仰]\n"
+                    f"示例：弃誓 @张三\n"
+                    f"      弃誓 @张三 文明"
+                )
+                return
+            target_name = at_player.player_name
+            new_faith = parts[0] if parts else None
+        else:
+            if not parts or len(parts) > 2:
+                yield event.plain_result(
+                    f"用法：弃誓 <玩家名> [新信仰]\n"
+                    f"示例：弃誓 张三\n"
+                    f"      弃誓 张三 文明"
+                )
+                return
+            target_name = parts[0]
+            new_faith = parts[1] if len(parts) > 1 else None
         success, message = await self.ladder_service.abandon_oath(
             group_id, target_name, new_faith, dict(self.config)
         )

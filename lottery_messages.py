@@ -64,19 +64,17 @@ POOL_EMPTY = "奖池尚未配置。"
 POOL_CONFIG_ERROR = "奖池配置有误，暂不可抽；请检查 lottery_pool.json。"
 
 POOL_ENTRY_USAGE = (
-    "用法：抽奖录入 <信仰> <等级> ...（仅管理员；替换后立即生效，旧奖池自动备份）\n"
-    "  A 级：抽奖录入 <信仰> A <新道具名>（也可写 抽奖录入 <信仰> A 1 <新道具名>）\n"
-    "  B/C 按位置：抽奖录入 <信仰> <B|C> <1|2> <新道具名>\n"
-    "  B/C 整组：抽奖录入 <信仰> <B|C> <新道具名1> <新道具名2>\n"
-    "  示例：抽奖录入 诞育 A 新神兵\n"
-    "  道具名不能含空白，且不能与池内其他道具重名。"
+    "用法：抽奖录入 <信仰> <等级> <新道具名>\n"
+    "  A：抽奖录入 <信仰> A <名>\n"
+    "  B/C：抽奖录入 <信仰> <B|C> <1|2> <名>，或 <信仰> <B|C> <名1> <名2>\n"
+    "  仅管理员；道具名 1-30 字、不含空白、不重名。"
 )
-POOL_INVALID_NAME = "非法道具名：{name}（不能含空白/控制字符，1-30 字，不能带有效等级括号）。"
-POOL_COUNT_ERROR = "{faith} 的 {grade} 需要 {expected} 个名字（按位置改请写成：抽奖录入 {faith} {grade} <1|2> <新名>）。"
-POOL_BAD_INDEX = "{faith} 的 {grade} 只有 {max} 个位置，位置必须是 1-{max}。"
-POOL_DUPLICATE_NAME = "道具名重复：{name}（全池道具名必须唯一）。"
+POOL_INVALID_NAME = "非法道具名：{name}（1-30 字，不含空白/控制字符/等级括号）"
+POOL_COUNT_ERROR = "{faith} {grade} 需要 {expected} 个名字（按位置：抽奖录入 {faith} {grade} <1|2> <新名>）"
+POOL_BAD_INDEX = "位置必须是 1-{max}"
+POOL_DUPLICATE_NAME = "道具名重复：{name}"
 POOL_WRITE_FAILED = "奖池写入失败：{reason}"
-POOL_NOT_READY = "当前奖池未配置完整（或文件有误），无法替换；请先手动修复 lottery_pool.json。"
+POOL_NOT_READY = "奖池未配置完整，请先修复 lottery_pool.json"
 
 
 def format_pool_replace_result(result: Dict) -> str:
@@ -97,10 +95,10 @@ NOT_FOUND_ITEM = "没有找到道具：{name}"
 ITEM_AMBIGUOUS = "同名道具存在多个等级，请写成「道具名（等级）」或使用编号。"
 GRADE_UNSUPPORTED = "该道具等级不可分解：{name}"
 BAD_QUANTITY = "数量必须为正整数，且不能超过持有数量。"
-INSUFFICIENT_POINTS = "信仰点不足：本次需要 {cost}，当前 {balance}。"
+INSUFFICIENT_POINTS = "玩家{name} 信仰点不足，本次需要 {cost}，当前 {balance}。"
 POINTS_LIMIT = "信仰点余额将达到上限（{limit}），操作已取消。"
 ADMIN_DELTA_TOO_LARGE = "单次最多 {limit} 信仰点。"
-DECOMPOSE_OK = "已分解 {item}，获得信仰点 +{points}（余额 {balance}）。"
+DECOMPOSE_OK = "已分解 {item}，信仰点 +{points}（余额 {balance}）。"
 POINTS_OK = "已{action} {name} 信仰点 {amount}（余额 {balance}）。"
 RECORD_EMPTY = "暂无抽奖记录。"
 RECORD_HEADER = "【最近一次抽奖】{time}"
@@ -202,7 +200,7 @@ def format_draw_line(index: int, draw) -> str:
     if getattr(draw, "faith", None):
         line += f"| {draw.faith}"
     if draw.converted_points:
-        line += f"（储物已满，折算 +{draw.converted_points} 信仰点）"
+        line += f"（储物已满，已折算为 {draw.converted_points} 信仰点）"
     return line
 
 
@@ -261,8 +259,11 @@ def sanitize_player_reply(reply_text: str, payload_json: Optional[str] = None) -
     return text
 
 
-def format_record(row: Dict) -> str:
-    header = RECORD_HEADER.format(time=row.get("created_at", ""))
+def format_record(row: Dict, player_name: Optional[str] = None) -> str:
+    if player_name:
+        header = f"【最近一次抽奖】{player_name} {row.get('created_at', '')}"
+    else:
+        header = RECORD_HEADER.format(time=row.get("created_at", ""))
     body = sanitize_player_reply(
         str(row.get("reply_text", "")), row.get("payload_json")
     )

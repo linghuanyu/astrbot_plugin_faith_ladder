@@ -189,6 +189,9 @@ class _Event:
     def plain_result(self, text):
         return text
 
+    def chain_result(self, chain):
+        return chain
+
     def stop_event(self):
         self.stopped = True
 
@@ -255,13 +258,25 @@ class TestScoreEntryFullwidthSign:
 
 
 class TestRegisterArgsFullwidthSign:
-    """`录入玩家 李四 诞育 猎人 ＋500 100`：分数位以前认不出全角符号，会被当成名字候选。"""
+    """`录入玩家 @李四 李四 诞育 猎人 ＋500 100`：分数位以前认不出全角符号，会被当成名字候选。
+
+    录入现在必须 @ 目标成员：这里把 @ 解析与名片读取替换成固定值，
+    只保留"参数分类与全角符号"这一条被测路径。
+    """
 
     async def test_fullwidth_sign_in_register_args(self, plugin_factory):
+        from unittest.mock import AsyncMock
+
         async with plugin_factory() as p:
+            p._get_at_user_id = AsyncMock(return_value="222")
+            p._fetch_member_card = AsyncMock(return_value=(
+                "", "未读到",
+                {"specific_faith": None, "faith": None, "class_": None, "player_name": None},
+                None,
+            ))
             replies = [
                 r async for r in p._register_player_impl(
-                    _Event(ADMIN, "录入玩家 李四 诞育 猎人 ＋500 100")
+                    _Event(ADMIN, "录入玩家 @李四 李四 诞育 猎人 ＋500 100")
                 )
             ]
 

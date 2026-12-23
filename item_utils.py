@@ -162,24 +162,24 @@ def parse_item_full_name(full_name: str) -> Tuple[str, Optional[str]]:
 
 
 def format_item_display(item_name: str, grade: Optional[str], quantity: int) -> str:
-    """格式化道具展示。数量1不显*1。
+    """格式化道具展示。数量1不显×1，数量放在等级括号之后。
     三种格式:
-    - 有效等级: '共生噬刃×3（C级）'
-    - 非标准等级: '淬锋砺剑×3（无等级）'
+    - 有效等级: '共生噬刃（C级）×3'
+    - 非标准等级: '淬锋砺剑（无等级）×3'
     - 无等级: '铁剑×5'
-    数量紧跟名字，等级在最后。
+    有等级时数量跟在等级括号后面，无等级时数量紧跟名字。
 
-    ('共生噬刃', 'C', 3)  → '共生噬刃×3（C级）'
+    ('共生噬刃', 'C', 3)  → '共生噬刃（C级）×3'
     ('共生噬刃', 'C', 1)  → '共生噬刃（C级）'
-    ('淬锋砺剑', '', 3)   → '淬锋砺剑×3（无等级）'
+    ('淬锋砺剑', '', 3)   → '淬锋砺剑（无等级）×3'
     ('淬锋砺剑', '', 1)   → '淬锋砺剑（无等级）'
     ('铁剑', None, 5)     → '铁剑×5'
     ('铁剑', None, 1)     → '铁剑'
     """
     qty_str = f"×{quantity}" if quantity > 1 else ""
     if grade:
-        return f"{item_name}{qty_str}（{grade}级）"
+        return f"{item_name}（{grade}级）{qty_str}"
     elif grade == "":
-        return f"{item_name}{qty_str}（无等级）"
+        return f"{item_name}（无等级）{qty_str}"
     else:
         return f"{item_name}{qty_str}"

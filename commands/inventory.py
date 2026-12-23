@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 from astrbot_plugin_faith_ladder.item_utils import extract_item_quantity, format_item_display
 from astrbot_plugin_faith_ladder.text_utils import split_rename_pair
 from astrbot_plugin_faith_ladder.commands.gate import ACTION_LABELS, parse_block_actions
+from astrbot_plugin_faith_ladder.commands.shared import resolve_at_target
 from astrbot_plugin_faith_ladder.messages import INVALID_ITEM_FORMAT, PERMISSION_DENIED
 
 
@@ -37,18 +38,34 @@ class InventoryCommandsMixin:
             return
 
         args = self._get_args(event, "赐予道具")
-        if not args:
-            yield event.plain_result("用法：赐予道具 <玩家名> <道具> <数量> ...\n示例：赐予道具 张三 铁剑 2 生命药水 3\n      或：赐予道具 张三 铁剑*2 生命药水*3")
+
+        # @ 目标支持：_get_args 已剥掉 @ 文本，剩余整段就是道具参数
+        has_at, at_player, at_error = await resolve_at_target(self, event, group_id)
+        if at_error:
+            yield event.plain_result(at_error)
             return
 
-        parts = args.split(None, 1)  # 分割为玩家名 + 剩余
-        if len(parts) < 2:
+        if has_at:
+            player_name = at_player.player_name
+            item_args = args.strip()
+        else:
+            if not args:
+                yield event.plain_result("用法：赐予道具 <玩家名> <道具> <数量> ...\n示例：赐予道具 张三 铁剑 2 生命药水 3\n      或：赐予道具 张三 铁剑*2 生命药水*3")
+                return
+
+            parts = args.split(None, 1)  # 分割为玩家名 + 剩余
+            if len(parts) < 2:
+                yield event.plain_result("用法：赐予道具 <玩家名> <道具> <数量> ...")
+                return
+
+            player_name = parts[0]
+            item_args = parts[1]
+
+        if not item_args:
             yield event.plain_result("用法：赐予道具 <玩家名> <道具> <数量> ...")
             return
-
-        player_name = parts[0]
         try:
-            items = self._parse_item_args(parts[1])
+            items = self._parse_item_args(item_args)
         except ValueError as e:
             yield event.plain_result(f"道具格式有误：{e}")
             return
@@ -88,19 +105,38 @@ class InventoryCommandsMixin:
             return
 
         args = self._get_args(event, "收回道具")
-        if not args:
-            yield event.plain_result("用法：收回道具 <玩家名> <道具*数量> ...\n      或：收回道具 <玩家名> <编号> ...（如 1 2 3）")
+
+        # @ 目标支持：_get_args 已剥掉 @ 文本，剩余整段就是道具/编号参数
+        has_at, at_player, at_error = await resolve_at_target(self, event, group_id)
+        if at_error:
+            yield event.plain_result(at_error)
             return
 
-        parts = args.split(None, 1)
-        if len(parts) < 2:
+        if has_at:
+            player_name = at_player.player_name
+            item_text = args.strip()
+        else:
+            if not args:
+                yield event.plain_result("用法：收回道具 <玩家名> <道具*数量> ...\n      或：收回道具 <玩家名> <编号> ...（如 1 2 3）")
+                return
+
+            parts = args.split(None, 1)
+            if len(parts) < 2:
+                yield event.plain_result("用法：收回道具 <玩家名> <道具*数量> ...\n      或：收回道具 <玩家名> <编号> ...（如 1 2 3）")
+                return
+
+            player_name = parts[0]
+            item_text = parts[1]
+
+        if not item_text:
             yield event.plain_result("用法：收回道具 <玩家名> <道具*数量> ...\n      或：收回道具 <玩家名> <编号> ...（如 1 2 3）")
             return
-
-        player_name = parts[0]
 
         # 获取玩家储物空间
-        player = await self.db_manager.get_player_by_name(group_id, player_name)
+        if has_at:
+            player = at_player
+        else:
+            player = await self.db_manager.get_player_by_name(group_id, player_name)
         if not player:
             yield event.plain_result(f"在本宇宙未寻找到（{player_name}）")
             return
@@ -111,7 +147,7 @@ class InventoryCommandsMixin:
             return
 
         # 尝试解析为编号模式（纯数字）
-        raw_parts = parts[1].strip().split()
+        raw_parts = item_text.strip().split()
         if all(p.isdigit() for p in raw_parts):
             # 编号模式：收回指定编号的道具（全部数量）
             items = []
@@ -175,18 +211,29 @@ class InventoryCommandsMixin:
             return
 
         args = self._get_args(event, "清除储物空间")
-        if not args or not args.strip():
-            yield event.plain_result(
-                "用法：清除储物空间 <玩家名> [道具名|全部]\n"
-                "示例：清除储物空间 Alice 全部        — 清空所有道具\n"
-                "      清除储物空间 Alice 共生噬刃     — 清除指定道具\n"
-                "      清除储物空间 Alice 共生噬刃（C级）— 清除指定等级"
-            )
+
+        # @ 目标支持：_get_args 已剥掉 @ 文本，剩余整段就是可选的道具名
+        has_at, at_player, at_error = await resolve_at_target(self, event, group_id)
+        if at_error:
+            yield event.plain_result(at_error)
             return
 
-        parts = args.split(None, 1)
-        player_name = parts[0]
-        raw_name = parts[1].strip() if len(parts) > 1 else None
+        if has_at:
+            player_name = at_player.player_name
+            raw_name = args.strip() or None
+        else:
+            if not args or not args.strip():
+                yield event.plain_result(
+                    "用法：清除储物空间 <玩家名> [道具名|全部]\n"
+                    "示例：清除储物空间 Alice 全部        — 清空所有道具\n"
+                    "      清除储物空间 Alice 共生噬刃     — 清除指定道具\n"
+                    "      清除储物空间 Alice 共生噬刃（C级）— 清除指定等级"
+                )
+                return
+
+            parts = args.split(None, 1)
+            player_name = parts[0]
+            raw_name = parts[1].strip() if len(parts) > 1 else None
 
         # 清空全部需要「全部」关键字确认
         if raw_name is None:
@@ -217,13 +264,21 @@ class InventoryCommandsMixin:
             return
 
         args = self._get_args(event, "添加状态")
+        add_usage = (
+            "用法：添加状态 <玩家名> <状态名> <天数> [阻断=祷词,赠送]\n"
+            "示例：添加状态 繁荣 虚弱 3\n"
+            "      添加状态 张三 沉默 2 阻断=祷词,赠送\n"
+            f"可阻断：{'、'.join(ACTION_LABELS.values())}（写「阻断=无」清除阻断）"
+        )
+
+        # @ 目标支持：_get_args 已剥掉 @ 文本，@ 后只剩 <状态名> <天数> [阻断=…]
+        has_at, at_player, at_error = await resolve_at_target(self, event, group_id)
+        if at_error:
+            yield event.plain_result(at_error)
+            return
+
         if not args:
-            yield event.plain_result(
-                "用法：添加状态 <玩家名> <状态名> <天数> [阻断=祷词,赠送]\n"
-                "示例：添加状态 繁荣 虚弱 3\n"
-                "      添加状态 张三 沉默 2 阻断=祷词,赠送\n"
-                f"可阻断：{'、'.join(ACTION_LABELS.values())}（写「阻断=无」清除阻断）"
-            )
+            yield event.plain_result(add_usage)
             return
 
         parts = args.split()
@@ -233,7 +288,24 @@ class InventoryCommandsMixin:
             block_raw = parts[-1][len("阻断="):]
             parts = parts[:-1]
 
-        if len(parts) < 3:
+        if has_at:
+            # @ 模式下目标名已从参数里剥掉：至少要有 <状态名> <天数>
+            if len(parts) < 2:
+                yield event.plain_result("用法：添加状态 @玩家 <状态名> <天数> [阻断=祷词,赠送]")
+                return
+            player_name = at_player.player_name
+            days_str = parts[-1]
+            status_name = " ".join(parts[:-1])
+        else:
+            if len(parts) < 3:
+                yield event.plain_result("用法：添加状态 <玩家名> <状态名> <天数> [阻断=祷词,赠送]")
+                return
+            player_name = parts[0]
+            # 状态名可能是多词（用空格分隔的最后一部分是天数）
+            days_str = parts[-1]
+            status_name = " ".join(parts[1:-1])
+
+        if not status_name:
             yield event.plain_result("用法：添加状态 <玩家名> <状态名> <天数> [阻断=祷词,赠送]")
             return
 
@@ -246,11 +318,6 @@ class InventoryCommandsMixin:
                 f"可选：{'、'.join(ACTION_LABELS.values())}（写「阻断=无」清除阻断）"
             )
             return
-
-        player_name = parts[0]
-        # 状态名可能是多词（用空格分隔的最后一部分是天数）
-        days_str = parts[-1]
-        status_name = " ".join(parts[1:-1])
 
         try:
             days = int(days_str)
@@ -282,17 +349,31 @@ class InventoryCommandsMixin:
             return
 
         args = self._get_args(event, "移除状态")
-        if not args:
-            yield event.plain_result("用法：移除状态 <玩家名> <状态名>")
+
+        # @ 目标支持：_get_args 已剥掉 @ 文本，剩余整段就是状态名
+        has_at, at_player, at_error = await resolve_at_target(self, event, group_id)
+        if at_error:
+            yield event.plain_result(at_error)
             return
 
-        parts = args.split(None, 1)
-        if len(parts) < 2:
-            yield event.plain_result("用法：移除状态 <玩家名> <状态名>")
-            return
+        if has_at:
+            player_name = at_player.player_name
+            status_name = args.strip()
+            if not status_name:
+                yield event.plain_result("用法：移除状态 @玩家 <状态名>")
+                return
+        else:
+            if not args:
+                yield event.plain_result("用法：移除状态 <玩家名> <状态名>")
+                return
 
-        player_name = parts[0]
-        status_name = parts[1].strip()
+            parts = args.split(None, 1)
+            if len(parts) < 2:
+                yield event.plain_result("用法：移除状态 <玩家名> <状态名>")
+                return
+
+            player_name = parts[0]
+            status_name = parts[1].strip()
 
         success, message = await self.ladder_service.remove_status(group_id, player_name, status_name)
         yield event.plain_result(message)
@@ -312,11 +393,24 @@ class InventoryCommandsMixin:
             return
 
         args = self._get_args(event, "清除状态")
-        if not args or not args.strip():
-            yield event.plain_result("用法：清除状态 <玩家名>")
+
+        # @ 目标支持：_get_args 已剥掉 @ 文本，@ 时 args 可为空
+        has_at, at_player, at_error = await resolve_at_target(self, event, group_id)
+        if at_error:
+            yield event.plain_result(at_error)
             return
 
-        player_name = args.strip()
+        if has_at:
+            # @ 时剩余参数若非空（多了 token）按用法报错，避免误清别人
+            if args.strip():
+                yield event.plain_result("用法：清除状态 @玩家")
+                return
+            player_name = at_player.player_name
+        else:
+            if not args or not args.strip():
+                yield event.plain_result("用法：清除状态 <玩家名>")
+                return
+            player_name = args.strip()
         success, message = await self.ladder_service.clear_statuses(group_id, player_name)
         yield event.plain_result(message)
 
@@ -341,17 +435,35 @@ class InventoryCommandsMixin:
         )
 
         args = self._get_args(event, "重命名状态")
-        parts = args.split(None, 1) if args else []
-        if len(parts) < 2:
-            yield event.plain_result(usage)
+
+        # @ 目标支持：_get_args 已剥掉 @ 文本，剩余整段就是「旧 新」对
+        has_at, at_player, at_error = await resolve_at_target(self, event, group_id)
+        if at_error:
+            yield event.plain_result(at_error)
             return
 
-        pair = split_rename_pair(parts[1])
-        if pair is None:
-            yield event.plain_result(usage)
-            return
+        if has_at:
+            rest = (args or "").strip()
+            if not rest:
+                yield event.plain_result(usage)
+                return
+            pair = split_rename_pair(rest)
+            if pair is None:
+                yield event.plain_result(usage)
+                return
+            player_name, (old_name, new_name) = at_player.player_name, pair
+        else:
+            parts = args.split(None, 1) if args else []
+            if len(parts) < 2:
+                yield event.plain_result(usage)
+                return
 
-        player_name, (old_name, new_name) = parts[0], pair
+            pair = split_rename_pair(parts[1])
+            if pair is None:
+                yield event.plain_result(usage)
+                return
+
+            player_name, (old_name, new_name) = parts[0], pair
         success, message = await self.ladder_service.rename_status(
             group_id, player_name, old_name, new_name
         )

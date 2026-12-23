@@ -14,6 +14,9 @@ if TYPE_CHECKING:
     from astrbot.api.event import AstrMessageEvent
 
 from astrbot_plugin_faith_ladder import constants
+from astrbot_plugin_faith_ladder.commands.shared import (
+    resolve_at_target, sync_group_card, sync_group_cards,
+)
 from astrbot_plugin_faith_ladder.message_formatter import format_help
 from astrbot_plugin_faith_ladder.messages import HELP_COOLDOWN_MSG, PERMISSION_DENIED
 from astrbot_plugin_faith_ladder.models import VALID_FAITHS
@@ -77,11 +80,20 @@ class AdminCommandsMixin:
             if not await self._check_perm(event):
                 yield event.plain_result(PERMISSION_DENIED["god_only"])
                 return
-            if len(parts) < 2:
-                yield event.plain_result("用法：天梯榜管理 删除 <玩家名>")
+            # @ 目标支持：_get_args 已剥掉 @ 文本，@ 后不再有目标名 token
+            has_at, at_player, at_error = await resolve_at_target(self, event, group_id)
+            if at_error:
+                yield event.plain_result(at_error)
                 return
-            target_name = parts[1]
-            player = await self.db_manager.get_player_by_name(group_id, target_name)
+            if has_at:
+                target_name = at_player.player_name
+                player = at_player
+            else:
+                if len(parts) < 2:
+                    yield event.plain_result("用法：天梯榜管理 删除 <玩家名>")
+                    return
+                target_name = parts[1]
+                player = await self.db_manager.get_player_by_name(group_id, target_name)
             deleted = await self.db_manager.delete_player_by_name(group_id, target_name)
             if not deleted and player and await self.db_manager.has_pending_gifts(group_id, player.player_id):
                 yield event.plain_result("该玩家有未结算的赠送，请先处理赠送或等待超时退回后再删除。")
@@ -98,10 +110,22 @@ class AdminCommandsMixin:
             if not await self._check_perm(event):
                 yield event.plain_result(PERMISSION_DENIED["god_only"])
                 return
-            if len(parts) < 3:
-                yield event.plain_result("用法：天梯榜管理 改名 <旧名> <新名>")
+            # @ 目标支持：@ 旧玩家 新名 → @ 剥离后只剩新名
+            has_at, at_player, at_error = await resolve_at_target(self, event, group_id)
+            if at_error:
+                yield event.plain_result(at_error)
                 return
-            old_name, new_name = parts[1], parts[2]
+            if has_at:
+                if len(parts) < 2:
+                    yield event.plain_result("用法：天梯榜管理 改名 @玩家 <新名>")
+                    return
+                old_name = at_player.player_name
+                new_name = parts[1]
+            else:
+                if len(parts) < 3:
+                    yield event.plain_result("用法：天梯榜管理 改名 <旧名> <新名>")
+                    return
+                old_name, new_name = parts[1], parts[2]
             max_name_len = constants.PLAYER_NAME_MAX_LENGTH
             if len(new_name) > max_name_len:
                 yield event.plain_result(f"玩家名过长，最长 {max_name_len} 个字符。")
@@ -118,9 +142,27 @@ class AdminCommandsMixin:
             yield event.plain_result(PERMISSION_DENIED["god_only"])
             return
 
-        if action == "clearoath" and len(parts) >= 2:
-            target_name = parts[1]
-            target_player = await self.db_manager.get_player_by_name(group_id, target_name)
+        if action == "clearoath":
+            # @ 目标支持：@ 剥离后不再有目标名 token
+            has_at, at_player, at_error = await resolve_at_target(self, event, group_id)
+            if at_error:
+                yield event.plain_result(at_error)
+                return
+            if has_at:
+                target_name = at_player.player_name
+                target_player = at_player
+                if len(parts) > 1:
+                    yield event.plain_result("用法：天梯榜管理 清除弃誓 @玩家\n发送「天梯榜管理」查看所有可用操作。")
+                    return
+            else:
+                if len(parts) < 2:
+                    yield event.plain_result(
+                        "用法：天梯榜管理 clearoath <玩家名>\n"
+                        "发送「天梯榜管理」查看所有可用操作。"
+                    )
+                    return
+                target_name = parts[1]
+                target_player = await self.db_manager.get_player_by_name(group_id, target_name)
             if not target_player:
                 yield event.plain_result(f"在本宇宙未寻找到（{target_name}）")
                 return
@@ -139,11 +181,34 @@ class AdminCommandsMixin:
             yield event.plain_result(f"储物空间迁移完成，共处理 {count} 条记录。")
             return
 
-        if action == "reset" and len(parts) >= 2:
-            target_name = parts[1]
+        if action == "reset":
+            # @ 目标支持：@ 剥离后不再有目标名 token
+            has_at, at_player, at_error = await resolve_at_target(self, event, group_id)
+            if at_error:
+                yield event.plain_result(at_error)
+                return
+            if has_at:
+                if len(parts) > 1:
+                    yield event.plain_result(
+                        "用法：天梯榜管理 重置 @玩家\n发送「天梯榜管理」查看所有可用操作。"
+                    )
+                    return
+                target_name = at_player.player_name
+            else:
+                if len(parts) < 2:
+                    yield event.plain_result(
+                        "用法：天梯榜管理 reset <玩家名>\n"
+                        "发送「天梯榜管理」查看所有可用操作。"
+                    )
+                    return
+                target_name = parts[1]
             ok, message = await self.ladder_service.reset_scores(
                 group_id, target_name, user_id,
             )
+            if ok:
+                # 分数已提交：按最新记录同步群名片（失败只记日志）
+                latest = await self.db_manager.get_player_by_name(group_id, target_name)
+                await sync_group_card(self, event, group_id, latest)
             yield event.plain_result(message)
             return
 
@@ -157,12 +222,28 @@ class AdminCommandsMixin:
                 return
             init_ladder = constants.INIT_LADDER_SCORE
             init_pilgrimage = constants.INIT_PILGRIMAGE_SCORE
+
+            # 重置前先快照，只对「原分数确有变化」的已绑定玩家同步群名片
+            snapshot_fn = getattr(self.db_manager, "get_all_players_in_group", None)
+            snapshot = await snapshot_fn(group_id) if callable(snapshot_fn) else []
+            changed_ids = {
+                p.player_id for p in snapshot
+                if p.ladder_score != init_ladder or p.pilgrimage_score != init_pilgrimage
+            }
+
             # 必须把配置里的初始分传下去：reset_all_scores 的默认值是硬编码的 1000/100，
             # 不改配置时看不出差别，改过初始分的群会出现「回复写 A、实际重置成 B」
             count = await self.db_manager.reset_all_scores(
                 group_id, initial_ladder=init_ladder, initial_pilgrimage=init_pilgrimage
             )
             self.ladder_service.invalidate_leaderboard_cache(group_id)
+
+            if changed_ids:
+                # 重置已提交：重新读取最新记录（分数已是初始值）再批量同步名片
+                fresh = await snapshot_fn(group_id) if callable(snapshot_fn) else []
+                to_sync = [p for p in fresh if p.player_id in changed_ids]
+                await sync_group_cards(self, event, group_id, to_sync)
+
             yield event.plain_result(f"已重置本群 {count} 名玩家的积分（天梯: {init_ladder}, 觐见: {init_pilgrimage}）。")
 
         elif action == "clear":
@@ -176,13 +257,6 @@ class AdminCommandsMixin:
             count = await self.db_manager.delete_all_players(group_id)
             self.ladder_service.invalidate_leaderboard_cache(group_id)
             yield event.plain_result(f"已清空本群所有数据，共删除 {count} 名玩家。")
-
-        elif action in ("reset", "clearoath"):
-            # 缺目标参数时给出用法，而不是落到下面报「未知操作」（此前的行为）
-            yield event.plain_result(
-                f"用法：天梯榜管理 {action} <玩家名>\n"
-                f"发送「天梯榜管理」查看所有可用操作。"
-            )
 
         else:
             yield event.plain_result(f"未知操作: {action}\n发送「天梯榜管理」查看所有可用操作。")
@@ -374,9 +448,12 @@ class AdminCommandsMixin:
     async def _group_member_change_impl(self, event: "AstrMessageEvent"):
         """监听群成员变动：白名单自动同步 + 离群成员移出祈愿队。（注册在 main.py）"""
         try:
-            # 检查是否为 aiocqhttp 的 notice 事件
+            # 监听器以 EventMessageType.ALL 注册，普通消息与 notice 都会进来；
+            # 这里只处理群成员增减两类 notice，其余消息立即早退。
             raw = getattr(event.message_obj, 'raw_message', None) or {}
             notice_type = raw.get('notice_type', '')
+            if notice_type not in ('group_increase', 'group_decrease'):
+                return
             group_id = str(raw.get('group_id', ''))
             user_id = str(raw.get('user_id', ''))
             if not group_id or not user_id:
@@ -394,24 +471,41 @@ class AdminCommandsMixin:
                 return
 
             if notice_type == 'group_decrease':
+                logger.info(
+                    f"[AutoWhitelist] 收到退群事件 group={group_id} user={user_id}"
+                )
                 # 祈愿清理不依赖 auto_whitelist_group：只要插件在该群启用就做
                 try:
                     await self.wish_service.drop_absent_member(group_id, user_id)
                 except Exception as e:
                     logger.error(f"[Wish] 退群清理祈愿队伍失败 {user_id}: {e}")
                 if self._cfg("auto_whitelist_group") == group_id:
-                    await self._handle_auto_whitelist(user_id, "leave")
+                    await self._handle_auto_whitelist(
+                        user_id, "leave", group_id=group_id, event=event
+                    )
             elif notice_type == 'group_increase':
+                logger.info(
+                    f"[AutoWhitelist] 收到入群事件 group={group_id} user={user_id}"
+                )
                 if self._cfg("auto_whitelist_group") == group_id:
-                    await self._handle_auto_whitelist(user_id, "join")
+                    await self._handle_auto_whitelist(
+                        user_id, "join", group_id=group_id, event=event
+                    )
         except Exception as e:
             logger.error(f"[AutoWhitelist] 处理成员变动事件失败: {e}")
 
-    async def _handle_auto_whitelist(self, user_id: str, action: str):
-        """处理白名单自动同步（加入进待审 / 离开即移除）。"""
+    async def _handle_auto_whitelist(
+        self, user_id: str, action: str, group_id=None, event=None
+    ):
+        """处理白名单自动同步（加入进待审 / 离开即移除）。
+
+        group_id/event 由事件层传入：入群提示优先用它们发回对应群；
+        不传时（旧调用/单测）退回配置里的 auto_whitelist_group。
+        """
         target_group = self._cfg("auto_whitelist_group")
         if not target_group:
             return
+        effective_group = group_id if group_id is not None else target_group
 
         if action == "join":
             # 入群不再直接授权：先进待审，等超管确认。否则"谁能进这个群"
@@ -419,10 +513,11 @@ class AdminCommandsMixin:
             # add_pending 带守卫：已是诸神的人入群不会再拿到一条待审行
             added = await self.db_manager.add_pending(user_id, "auto")
             if added:
-                logger.info(f"[AutoWhitelist] 入群待审: {user_id}")
-                await self._notify_group(
-                    target_group,
-                    "有新成员加入，已记入待审名单；"
+                logger.info(f"[AutoWhitelist] 入群待审: {user_id} group={effective_group}")
+                await self._notify_event_group(
+                    event,
+                    effective_group,
+                    f"有新成员（{user_id}）加入，已记入待审名单；"
                     "管理员可发送「白名单 待审」查看，或用「白名单 全部通过」一次确认。",
                 )
         elif action == "leave":
@@ -432,22 +527,57 @@ class AdminCommandsMixin:
                 logger.info(f"[AutoWhitelist] 自动移除白名单: {user_id}")
                 self.permission_service.invalidate_cache(user_id)
 
-    async def _notify_group(self, group_id, text: str) -> None:
-        """往群里发一条提示（纯发送通道）。无 context（单测）或会话串未知时静默跳过。
+    async def _notify_group(self, group_id, text: str) -> bool:
+        """往群里发一条提示（纯发送通道），返回是否发送成功。
 
-        与祈愿播报同构：拿到不 umo 就宁可跳过，也不要发到别的地方去。
+        与祈愿播报同构：无 context（单测）或会话串未知时就宁可跳过，也不要发到
+        别的地方去。返回 True 表示 context.send_message 已成功返回。
         """
         context = getattr(self, "context", None)
         if context is None or not group_id or not text:
-            return
+            logger.debug(
+                f"[AutoWhitelist] 缺少 context/群号/文本，跳过群提示 group={group_id}"
+            )
+            return False
         umo = self._resolve_umo(str(group_id))
         if not umo:
             logger.warning(f"[AutoWhitelist] 群 {group_id} 的会话标识未知，跳过待审提示")
-            return
+            return False
         try:
             from astrbot.api.message_components import Plain
 
             from astrbot_plugin_faith_ladder.commands.shared import wrap_message_chain
             await context.send_message(umo, wrap_message_chain([Plain(text=text)]))
+            return True
         except Exception as e:
             logger.error(f"[AutoWhitelist] 发送待审提示失败: {e}")
+            return False
+
+    async def _notify_event_group(self, event, group_id, text: str) -> bool:
+        """待审提示发送：先走 context（完整会话串），失败再用事件 bot 直发群消息。
+
+        事件里的 bot 是裸 OneBot 调用，参数必须是纯 dict/字符串（消息组件不可
+        JSON 序列化，见 test_forward_payload 守卫），所以 message 直接传字符串。
+        两条通道都失败只记 warning，不影响待审记录已经入库的事实。
+        """
+        if await self._notify_group(group_id, text):
+            return True
+        bot = getattr(event, "bot", None) if event is not None else None
+        call_action = getattr(bot, "call_action", None)
+        if not callable(call_action):
+            logger.debug(
+                f"[AutoWhitelist] 无可用事件 bot 回退通道，待审提示未发送 group={group_id}"
+            )
+            return False
+        try:
+            await call_action(
+                "send_group_msg",
+                group_id=int(group_id),
+                message=text,
+            )
+            return True
+        except Exception as e:
+            logger.warning(
+                f"[AutoWhitelist] 回退发送待审提示失败 group={group_id}: {e}"
+            )
+            return False

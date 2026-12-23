@@ -44,6 +44,15 @@ class TestParseBlockActions:
         assert format_block_actions("") == ""
         assert format_block_actions(None) == ""
 
+    def test_lottery_and_inventory_labels(self):
+        assert parse_block_actions("抽奖,分解,储物空间,拒绝赠送") == (
+            "lottery_draw,lottery_decompose,query_inventory,gift_reject",
+            [],
+        )
+        assert format_block_actions(
+            "lottery_draw,lottery_decompose,query_inventory,gift_reject"
+        ) == "抽奖、分解、储物空间、拒绝赠送"
+
 
 class _StatusHost(ConfigMixin, GateMixin):
     """闸门 + 一个固定的"发起人"。"""
@@ -114,6 +123,25 @@ class TestStatusBlockingByGate:
         """身份识别不到时放行：用弱身份拦人反而会成为新的骚扰手段。"""
         host = _StatusHost(db_manager, None)
         assert await host._gate(_Event(), "prayer") == (False, None)
+
+    @pytest.mark.parametrize(
+        "action,label",
+        [
+            ("lottery_draw", "抽奖"),
+            ("lottery_decompose", "分解"),
+            ("query_inventory", "储物空间"),
+            ("gift_reject", "拒绝赠送"),
+        ],
+    )
+    async def test_new_actions_can_be_blocked(self, db_manager, action, label):
+        await db_manager.upsert_player("g1", "u1", "张三")
+        player = await db_manager.get_player_by_name("g1", "张三")
+        await self._add(db_manager, player, "沉默", 2, action)
+
+        host = _StatusHost(db_manager, player)
+        blocked, msg = await host._gate(_Event(), action)
+        assert blocked is True
+        assert "沉默" in msg and label in msg
 
     async def test_non_blockable_action_skips_db(self, db_manager):
         """不在可阻断表里的动作（如排行榜）不查数据库。"""

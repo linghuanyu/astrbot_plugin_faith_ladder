@@ -14,6 +14,7 @@ import random
 from typing import TYPE_CHECKING, Optional
 
 from astrbot_plugin_faith_ladder import constants
+from astrbot_plugin_faith_ladder.commands.shared import resolve_at_target
 from astrbot_plugin_faith_ladder.messages import (
     INVENTORY_COOLDOWN_MSG,
     INVENTORY_EASTER_EGG_MESSAGES,
@@ -143,11 +144,19 @@ class QueryCommandsMixin:
         args = args.strip() if args else ""
 
         if has_perm:
-            # 诸神/管理员：必须指定目标
-            if not args:
-                yield event.plain_result("用法：查询储物空间 <玩家名> [玩家名2 ...]")
+            # 诸神/管理员：@ 目标支持（@ 时后续 args 可为空）
+            has_at, at_player, at_error = await resolve_at_target(self, event, group_id)
+            if at_error:
+                yield event.plain_result(at_error)
                 return
-            names = args.split()
+            if has_at:
+                names = [at_player.player_name]
+            else:
+                # 必须指定目标
+                if not args:
+                    yield event.plain_result("用法：查询储物空间 <玩家名> [玩家名2 ...]")
+                    return
+                names = args.split()
         else:
             # 非诸神：强制 QQ 识别（高性能，需先绑定 QQ）
             self_player = await self._resolve_self_player(event)

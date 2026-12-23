@@ -21,19 +21,17 @@ WISH_MESSAGES = {
     # 发起播报：这条是群里唯一的新鲜事入口，必须一眼看出「谁开的、缺几人、什么日子」
     "open": [
         "{leader} 起了个愿：【{team}】，招 {capacity} 人，现 {count} 人，缺 {missing}。",
-        "有人敲了敲神明的门：「{team}」——{leader} 领头，还缺 {missing} 人。",
         "【{team}】挂上了名册的一角。{leader} 站在最前面，身后 {count} 人，缺 {missing}。",
     ],
     # 缺人提醒：隔一段时间催一次，顺带报剩余时间
     "remind": [
         "【{team}】还在等：{count}/{capacity}，还缺 {missing} 人，剩 {minutes} 分钟。",
-        "{team} 没散，只是还差 {missing} 个人。（还剩 {minutes} 分钟）",
+        "{team} 还差 {missing} 个人。（还剩 {minutes} 分钟）",
     ],
     # 发车：整段里最重要的一句，要让群里看懂「你们一起被记住了三天」
     "depart": [
         "{team} 齐了。{members}——这 {days} 天里，你们是同一场试炼的人。",
         "神明看了一眼名单：{members}。【{team}】，{days} 天。",
-        "{team} 成行。{members}，往后 {days} 天，你们共用同一个名字。",
     ],
     # 名额被别队抢走：明确告知「不是你们的问题」
     "voided": [
@@ -43,7 +41,6 @@ WISH_MESSAGES = {
     # 超时解散：只在队里有人时才播报，空队不吵人
     "timeout": [
         "【{team}】等了太久，散了。{count} 个人，没能凑成一场试炼。",
-        "再没有人应【{team}】的愿，它自己熄了。",
     ],
     # 诸神换人：名单是公开的承诺，动了就要说一声
     "swap": [

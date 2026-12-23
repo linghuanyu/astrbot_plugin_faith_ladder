@@ -244,11 +244,11 @@ class TestBatchParseWithItems:
             assert resolved == {("测试", "B"): 10}, written
 
     def test_parse_alternative_ladder_name(self, service):
-        """Test '封神之路' (alternative name) and colon format."""
+        """Test colon format and signed points."""
         text = (
             "【玩家: 阡陌 寂灭使徒 1075 108 表现评分:A】\n"
             "【获得道具:泯灭手枪(B)】\n"
-            "【封神之路:+14】\n"
+            "【登神之路:+14】\n"
             "【觐见之梯:+2】\n"
             "【当前登神之路得分:1089】\n"
             "【当前觐见之梯得分:110】\n"
@@ -499,6 +499,24 @@ class TestExtractItemQuantity:
         assert qty == 3
         assert parse_item_full_name(rest) == ("淬锋砺剑", "")
 
+    def test_new_display_format_roundtrip(self):
+        """新展示格式（数量在等级后）输出经解析可还原基础名、等级与数量。"""
+        from astrbot_plugin_faith_ladder.item_utils import (
+            format_item_display,
+            parse_item_full_name,
+        )
+        cases = [
+            ("共生噬刃", "C", 3, "共生噬刃（C级）×3", ("共生噬刃", "C")),
+            ("淬锋砺剑", "", 3, "淬锋砺剑（无等级）×3", ("淬锋砺剑", "")),
+            ("铁剑", None, 5, "铁剑×5", ("铁剑", None)),
+        ]
+        for name, grade, qty, expected_display, expected_parsed in cases:
+            display = format_item_display(name, grade, qty)
+            assert display == expected_display
+            rest, parsed_qty = self._parse(display)
+            assert parsed_qty == qty
+            assert parse_item_full_name(rest) == expected_parsed
+
 
 class TestParseItemFullName:
     """Tests for parse_item_full_name."""
@@ -569,7 +587,7 @@ class TestFormatItemDisplay:
     def test_with_grade_qty_gt_1(self):
         from astrbot_plugin_faith_ladder.item_utils import format_item_display
         result = format_item_display("共生噬刃", "C", 3)
-        assert result == "共生噬刃×3（C级）"
+        assert result == "共生噬刃（C级）×3"
 
     def test_with_grade_qty_1(self):
         from astrbot_plugin_faith_ladder.item_utils import format_item_display
@@ -585,7 +603,7 @@ class TestFormatItemDisplay:
     def test_invalid_grade_display_qty(self):
         from astrbot_plugin_faith_ladder.item_utils import format_item_display
         result = format_item_display("淬锋砺剑", "", 3)
-        assert result == "淬锋砺剑×3（无等级）"
+        assert result == "淬锋砺剑（无等级）×3"
 
     def test_no_grade_qty_gt_1(self):
         from astrbot_plugin_faith_ladder.item_utils import format_item_display

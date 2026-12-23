@@ -45,7 +45,8 @@ ACTION_FEATURE: Dict[str, str] = {
     "scoreboard": "feature_scoreboard_enabled",
     "qq_admin": "feature_qq_admin_enabled",
     "wish": "feature_wish_enabled",
-    "lottery": "feature_lottery_enabled",
+    "lottery_draw": "feature_lottery_enabled",
+    "lottery_decompose": "feature_lottery_enabled",
 }
 
 # 可被「状态」阻断的动作 → 中文标签（用于「添加状态 … 阻断=祷词,赠送」与卡片展示）
@@ -53,8 +54,12 @@ ACTION_LABELS: Dict[str, str] = {
     "prayer": "祷词",
     "gift_send": "赠送",
     "gift_accept": "接受赠送",
+    "gift_reject": "拒绝赠送",
     "query": "查询",
+    "query_inventory": "储物空间",
     "wish": "祈愿",
+    "lottery_draw": "抽奖",
+    "lottery_decompose": "分解",
 }
 
 LABEL_ACTIONS: Dict[str, str] = {label: action for action, label in ACTION_LABELS.items()}

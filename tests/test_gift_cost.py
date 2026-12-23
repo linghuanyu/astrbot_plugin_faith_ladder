@@ -74,6 +74,7 @@ class TestGiftPointCost:
         out = await _send(svc, "铁剑（C级）", 1)
         assert out.ok is False and out.code == "insufficient_points"
         assert "不足" in out.message and "10" in out.message
+        assert "需 10，当前 5" in out.message, "提示要写清所需与余额"
         assert (await db_manager.get_player("g1", "u1")).faith_points == 5
         items = await db_manager.get_player_items("g1", "u1")
         assert len(items) == 1 and items[0]["quantity"] == 1
@@ -99,6 +100,7 @@ class TestGiftPointCost:
         svc = LadderService(db_manager, config_getter=lambda: {"inventory_capacity": 50})
         out = await _send(svc, "铁剑（C级）", 1)
         assert out.ok is False and out.code == "pending_exists"
+        assert "有待处理赠送" in out.message, "简略文案仍要说明原因"
         assert (await db_manager.get_player("g1", "u1")).faith_points == 100
         assert (await db_manager.get_player_items("g1", "u1"))[0]["quantity"] == 1
 
@@ -207,7 +209,7 @@ async def test_gift_command_success_shows_fee(db_manager):
     results = [r async for r in host._gift_item_impl(_Event())]
     assert len(results) == 1
     assert "已扣除 Alice 信仰点 20（余额 80）" in results[0]
-    assert "手续费：20 信仰点（不退还）" in results[0]
+    assert "手续费：20 信仰点" in results[0]
     assert "等待 Bob 接受" in results[0]
     assert (await db_manager.get_player("g1", "u1")).faith_points == 80
 

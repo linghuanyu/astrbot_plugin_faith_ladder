@@ -20,6 +20,7 @@ except ImportError:  # 无 AstrBot 环境（如跑测试）时退回标准库日
     logger = logging.getLogger(__name__)
 
 from astrbot_plugin_faith_ladder import constants
+from astrbot_plugin_faith_ladder.commands.shared import resolve_at_target
 from astrbot_plugin_faith_ladder.messages import GIFT_SEND_COOLDOWN_MSG
 from astrbot_plugin_faith_ladder.text_utils import CQ_CODE_RE
 
@@ -41,23 +42,39 @@ class GiftCommandsMixin:
         sender_player = await self._resolve_self_player(event)
         if not sender_player:
             yield event.plain_result(
-                "你尚未绑定 QQ，无法赠送道具。\n"
-                "请让诸神使用「绑定QQ @你」完成绑定。"
+                "未绑定 QQ，无法赠送道具（请让诸神「绑定QQ @你」）。"
             )
             return
         sender_name = sender_player.player_name
 
         args = self._get_args(event, "赠送道具")
-        if not args:
-            yield event.plain_result("用法：赠送道具 <接收方名> <道具名> [数量]\n示例：赠送道具 Bob 铁剑 3\n      或：赠送道具 Bob 铁剑*3")
+        gift_usage = "用法：赠送道具 <接收方> <道具名> [数量]"
+
+        # @ 目标支持：_get_args 已剥掉 @ 文本，剩余整段就是道具参数
+        has_at, at_receiver, at_error = await resolve_at_target(self, event, group_id)
+        if at_error:
+            yield event.plain_result(at_error)
             return
 
-        parts = args.split(None, 1)
-        if len(parts) < 2:
-            yield event.plain_result("用法：赠送道具 <接收方名> <道具名> [数量]")
-            return
+        if has_at:
+            receiver_name = at_receiver.player_name
+            receiver_player = at_receiver
+            item_args = args.strip()
+            if not item_args:
+                yield event.plain_result(gift_usage)
+                return
+        else:
+            if not args:
+                yield event.plain_result(gift_usage)
+                return
 
-        receiver_name, item_args = parts[0], parts[1].strip()
+            parts = args.split(None, 1)
+            if len(parts) < 2:
+                yield event.plain_result(gift_usage)
+                return
+
+            receiver_name, item_args = parts[0], parts[1].strip()
+            receiver_player = await self.db_manager.get_player_by_name(group_id, receiver_name)
 
         # 解析道具（只支持一种）
         try:
@@ -66,7 +83,7 @@ class GiftCommandsMixin:
             yield event.plain_result(f"道具格式有误：{e}")
             return
         if not items:
-            yield event.plain_result("未指定有效道具。格式: 道具名 [数量] 或 道具名*数量")
+            yield event.plain_result("未指定有效道具。")
             return
         if len(items) > 1:
             # 此前会静默丢弃除第一件以外的道具，玩家以为都送出去了
@@ -75,9 +92,8 @@ class GiftCommandsMixin:
 
         item_raw, quantity = items[0]
 
-        # 查找接收方
-        receiver_player = await self.db_manager.get_player_by_name(group_id, receiver_name)
-        if not receiver_player:
+        # 查找接收方（@ 路径已按 @ 解析出接收方）
+        if not has_at and not receiver_player:
             yield event.plain_result(f"在本宇宙未寻找到（{receiver_name}）")
             return
 
@@ -222,7 +238,7 @@ class GiftCommandsMixin:
             gift = await self.db_manager.get_pending_gift(group_id, receiver_id)
             if not gift:
                 verb = '接受' if action == 'accept' else '拒绝'
-                return f'没有待{verb}的赠送（或赠送已超时退回）。'
+                return f'没有待{verb}的赠送。'
             _, message = await self.ladder_service.gifts.settle(
                 group_id, receiver_id, gift['gift_id'], action,
                 is_god=is_god, daily_limit=self._cfg('gift_daily_accept_limit'),

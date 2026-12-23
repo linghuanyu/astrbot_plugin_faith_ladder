@@ -92,6 +92,9 @@ class _Host(ConfigMixin, GateMixin, LotteryCommandsMixin):
     async def _resolve_self_player(self, event):
         return self.player
 
+    async def _resolve_self_player_lenient(self, event):
+        return self.player
+
     async def _check_perm(self, event):
         return self.is_god
 
@@ -189,7 +192,7 @@ class TestDrawCommands:
         replies = await _collect(
             host._lottery_draw_impl(_Event("道具抽奖 记录 Alice", message_id="m2"))
         )
-        assert replies and "最近一次抽奖" in replies[0]
+        assert replies and replies[0].startswith("【最近一次抽奖】Alice ")
 
     async def test_record_has_independent_600s_cooldown(self, ctx):
         """记录独立 600s：不拦抽奖，抽奖也不解记录窗口。"""
@@ -197,7 +200,7 @@ class TestDrawCommands:
         first = await _collect(
             host._lottery_draw_impl(_Event("道具抽奖 记录 Alice", message_id="r1"))
         )
-        assert first == ["暂无抽奖记录。"]
+        assert first == ["Alice 暂无抽奖记录。"]
 
         second_event = _Event("道具抽奖 记录 Alice", message_id="r2")
         second = await _collect(host._lottery_draw_impl(second_event))
@@ -241,7 +244,7 @@ class TestDrawCommands:
         replies = await _collect(
             host._lottery_draw_impl(_Event("道具抽奖 记录 Alice"))
         )
-        assert replies == ["暂无抽奖记录。"]
+        assert replies == ["Alice 暂无抽奖记录。"]
 
     async def test_record_god_needs_no_player_record_or_binding(self, ctx):
         """诸神本人没有玩家记录/未绑定 QQ 也能查别人。"""
@@ -250,7 +253,7 @@ class TestDrawCommands:
         replies = await _collect(
             host._lottery_draw_impl(_Event("道具抽奖 记录 Alice"))
         )
-        assert replies == ["暂无抽奖记录。"]
+        assert replies == ["Alice 暂无抽奖记录。"]
         assert all("绑定 QQ" not in r for r in replies)
 
     async def test_record_target_without_draws_is_empty(self, ctx):
@@ -259,7 +262,29 @@ class TestDrawCommands:
         replies = await _collect(
             host._lottery_draw_impl(_Event("道具抽奖 记录 Bob", message_id="m2"))
         )
-        assert replies == ["暂无抽奖记录。"]
+        assert replies == ["Bob 暂无抽奖记录。"]
+
+    async def test_status_block_stops_draw_without_charge_or_write(self, ctx):
+        """状态阻断「抽奖」：拦下抽奖，不扣信仰点、不写记录、不占冷却。"""
+        db, svc, host, player, _ = ctx
+        await db.add_status("g1", "u1", "沉默", 2, "lottery_draw")
+        await db.commit()
+        event = _Event("道具抽奖", message_id="m1")
+        replies = await _collect(host._lottery_draw_impl(event))
+        assert replies and "无法抽奖" in replies[0]
+        assert (await db.get_player("g1", "u1")).faith_points == 10000
+        assert await db.get_recent_draws("g1", "u1") == []
+        assert host.cooldown_manager.check_cooldown("100:lottery_draw", 60) is True
+
+    async def test_status_block_does_not_block_record(self, ctx):
+        """阻断「抽奖」不影响诸神查看记录（记录走 _gate(event, None)）。"""
+        db, svc, host, player, _ = ctx
+        await db.add_status("g1", "u1", "沉默", 2, "lottery_draw")
+        await db.commit()
+        replies = await _collect(
+            host._lottery_draw_impl(_Event("道具抽奖 记录 Alice", message_id="m1"))
+        )
+        assert replies == ["Alice 暂无抽奖记录。"]
 
     async def test_record_unknown_target_without_consuming_cooldown(self, ctx):
         db, svc, host, player, _ = ctx
@@ -300,7 +325,7 @@ class TestDrawCommands:
         )
         other = _Event("道具抽奖 记录 Alice", message_id="r2", sender="101")
         replies = await _collect(host._lottery_draw_impl(other))
-        assert replies == ["暂无抽奖记录。"]
+        assert replies == ["Alice 暂无抽奖记录。"]
 
     async def test_missing_message_id_still_draws(self, ctx):
         db, svc, host, player, _ = ctx
@@ -564,6 +589,19 @@ class TestDecomposeAndPointsCommands:
         assert replay and "未重复扣点" in replay[0]
         assert (await db.get_player("g1", "u1")).faith_points == before + 100
         assert await db.get_player_items("g1", "u1") == []
+
+    async def test_status_block_stops_decompose_without_changes(self, ctx):
+        """状态阻断「分解」：拦下分解，不扣道具、不返点、不占冷却。"""
+        db, svc, host, player, _ = ctx
+        await db.add_item("g1", "u1", "铁剑", 1, grade="C")
+        await db.add_status("g1", "u1", "沉默", 2, "lottery_decompose")
+        await db.commit()
+        replies = await _collect(host._lottery_decompose_impl(_Event("道具分解 1")))
+        assert replies and "无法分解" in replies[0]
+        assert (await db.get_player("g1", "u1")).faith_points == 10000
+        items = await db.get_player_items("g1", "u1")
+        assert items and items[0]["quantity"] == 1
+        assert host.cooldown_manager.check_cooldown("100:lottery_decompose", 1) is True
 
     async def test_grant_and_take_by_name(self, ctx):
         db, svc, host, player, _ = ctx

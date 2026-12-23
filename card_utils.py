@@ -60,6 +60,65 @@ def build_specific_class_prefix_index(
     return index
 
 
+def build_specific_class_lookup(
+    specific_classes: Dict[str, SpecificClassEntry]
+) -> Dict[Tuple[str, str], str]:
+    """把 main.py 的 `{具体职业名: (信仰, 命途, 基础职业)}` 反转成
+    `{(信仰, 基础职业): 具体职业名}`，供群名片回写时按档案里的信仰+基础职业找回具体职业。
+
+    异常值（不是三元组、字段为空/非字符串、具体职业名为空）直接跳过：这张表来自
+    配置，坏掉一条不该让整张名片拼不出来。
+    """
+    lookup: Dict[Tuple[str, str], str] = {}
+    for specific_name, entry in (specific_classes or {}).items():
+        if not isinstance(entry, (tuple, list)) or len(entry) != 3:
+            continue
+        faith, _path, basic_class = entry
+        if not all(
+            isinstance(value, str) and value
+            for value in (specific_name, faith, basic_class)
+        ):
+            continue
+        lookup[(faith, basic_class)] = specific_name
+    return lookup
+
+
+def format_group_card(
+    player,
+    specific_class_lookup: Optional[Dict[Tuple[str, str], str]] = None,
+) -> str:
+    """按数据库中的玩家最新记录拼接群名片文本。
+
+    格式：`【标签】姓名 职业 天梯分 觐见分`。
+    - 标签取具体信仰，没有则退回命途；两者都没有就不加【】标签
+    - 职业优先具体职业（按 (具体信仰, 基础职业) 查表），查不到退回基础职业；
+      职业为空则省略职业段
+    - 不读取现有群名片，调用方直接把结果写回即可
+
+    例：`【命运】明眸 终末之笔 1050 120`、`【生命】张三 战士 1000 100`。
+    """
+    if player is None:
+        return ""
+    tag = getattr(player, "specific_faith", None) or getattr(player, "faith", None)
+    player_name = getattr(player, "player_name", "") or ""
+    head = f"【{tag}】{player_name}" if tag else player_name
+
+    class_name = getattr(player, "class_", None)
+    specific_class = None
+    if class_name and specific_class_lookup:
+        specific_class = specific_class_lookup.get(
+            (getattr(player, "specific_faith", None), class_name)
+        )
+    class_text = specific_class or class_name
+
+    parts = [head]
+    if class_text:
+        parts.append(class_text)
+    parts.append(str(getattr(player, "ladder_score", 0) or 0))
+    parts.append(str(getattr(player, "pilgrimage_score", 0) or 0))
+    return " ".join(parts)
+
+
 def extract_card_words(card: str) -> List[str]:
     """取出名片中的关键词：剥掉开头的【标签】，去掉纯数字词。
 
