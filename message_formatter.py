@@ -309,8 +309,8 @@ def format_help(config: dict, *, is_god: bool = True) -> str:
         (None, (
             f"[积分管理] (诸神权限)\n"
             f"{cmd_add} <玩家名> <登神之路分变化> <觐见梯变化>\n"
-            f"{cmd_batch} - 粘贴结算文本批量录入积分和道具\n"
-            f"{cmd_batch} 确认 - 紧凑格式（每行：玩家名 [道具] 天梯分 觐见分 [信仰点100]）先预览，确认后才录入\n"
+            f"{cmd_batch} - 粘贴结算文本批量录入积分和道具；紧凑格式"
+            f"（每行：玩家名 [道具] 天梯分 觐见分 [信仰点100]）会转换成可复制的标准标签块\n"
             f"{cmd_abandon_oath} <玩家名> [新命途] - 标记背誓者\n"
         ), True),
         (None, inventory_section, False),

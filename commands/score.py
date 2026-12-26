@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import re
-import time
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -23,10 +22,6 @@ from astrbot_plugin_faith_ladder.commands.shared import (
 )
 from astrbot_plugin_faith_ladder.messages import (
     BATCH_ALL_SUCCESS,
-    BATCH_COMPACT_PREVIEW_FOOTER,
-    BATCH_COMPACT_PREVIEW_HEADER,
-    BATCH_CONFIRM_EXPIRED,
-    BATCH_CONFIRM_NONE,
     BATCH_COOLDOWN_MSG,
     BATCH_PARTIAL_SKIP,
     PERMISSION_DENIED,
@@ -40,11 +35,7 @@ except ImportError:  # 无 AstrBot 环境（如跑测试）时退回标准库日
     import logging
     logger = logging.getLogger(__name__)
 
-# 破坏性操作的确认口令，沿用仓库既有约定（同「天梯榜管理 清空 确认」等）。
-CONFIRM_TOKEN = "确认"
 BATCH_CMD_NAME = "批量录入"
-# 内部哨兵：表示「用触发事件自己的 message_id」；与显式传 None（不设精华）区分。
-_USE_EVENT_MESSAGE_ID = object()
 
 
 class ScoreCommandsMixin:
@@ -128,21 +119,13 @@ class ScoreCommandsMixin:
             await sync_group_card(self, event, group_id, latest)
         yield event.plain_result( message)
 
-    # === 紧凑格式批量录入：待确认状态（内存态） ===
-
-    def _batch_pending_store(self):
-        """待确认表 {(group_id, user_id): {...}}；只存内存，重启即清空。"""
-        store = getattr(self, "_pending_batch_confirm", None)
-        if not isinstance(store, dict):
-            store = {}
-            self._pending_batch_confirm = store
-        return store
+    # === 紧凑格式批量录入：同用户串行锁（仅内存态） ===
 
     def _batch_lock_map(self):
-        locks = getattr(self, "_pending_batch_locks", None)
+        locks = getattr(self, "_batch_locks", None)
         if not isinstance(locks, dict):
             locks = {}
-            self._pending_batch_locks = locks
+            self._batch_locks = locks
         return locks
 
     def _batch_user_lock(self, key):
@@ -155,25 +138,11 @@ class ScoreCommandsMixin:
         return lock
 
     @staticmethod
-    def _prune_expired_batches(store):
-        now = time.time()
-        timeout = constants.BATCH_CONFIRM_TIMEOUT_SECONDS
-        expired = [
-            k for k, v in store.items()
-            if now - float(v.get("created_at", 0) or 0) > timeout
-        ]
-        for k in expired:
-            store.pop(k, None)
-
-    @staticmethod
     def _event_message_id(event):
         return getattr(getattr(event, "message_obj", None), "message_id", None)
 
-    async def _settle_batch(
-        self, event, group_id, user_id, cd_key, parsed_list,
-        essence_message_id=_USE_EVENT_MESSAGE_ID,
-    ):
-        """真正的批量结算并返回回复文本（标准直录与确认路径共用）。"""
+    async def _settle_batch(self, event, group_id, user_id, cd_key, parsed_list):
+        """真正的批量结算并返回回复文本（标准直录路径）。"""
         # 参数与文本都有效，此时才占用冷却
         self.cooldown_manager.set_cooldown(cd_key)
 
@@ -204,7 +173,7 @@ class ScoreCommandsMixin:
             reply_parts.append(f"\n以下玩家不在本宇宙，已跳过: {', '.join(skipped)}")
 
         # 自动将批量录入消息设置为精华消息（仅在确有写入时才标记）
-        await self._try_set_essence(event, message_id=essence_message_id)
+        await self._try_set_essence(event)
         return "\n".join(reply_parts)
 
     async def _batch_add_score_locked(self, event, group_id, user_id, key):
@@ -220,39 +189,6 @@ class ScoreCommandsMixin:
 
         cooldown_seconds = constants.LADDER_COOLDOWN_SECONDS
         cd_key = f"{user_id}:batch"
-
-        # 确认分支放在普通冷却拦门之前判：重复确认应回「没有待确认」，
-        # 而不是被上一次结算刚设置的 600s 冷却挡住。
-        if args == CONFIRM_TOKEN:
-            store = self._batch_pending_store()
-            pending = store.get(key)
-            if not pending:
-                return BATCH_CONFIRM_NONE.format(cmd=BATCH_CMD_NAME)
-
-            timeout = constants.BATCH_CONFIRM_TIMEOUT_SECONDS
-            if time.time() - float(pending.get("created_at", 0) or 0) > timeout:
-                store.pop(key, None)
-                return BATCH_CONFIRM_EXPIRED.format(seconds=timeout)
-
-            blocked, cd_msg = cooldown_check(
-                self.cooldown_manager, cd_key, cooldown_seconds, BATCH_COOLDOWN_MSG
-            )
-            if blocked:
-                if cd_msg:
-                    return cd_msg
-                self._stop_event_quietly(event)
-                return None
-
-            # 同步段内 pop 取走（其后才 await）：并发两次确认只有一个能拿到，
-            # 不会把同一条待确认结算两遍。
-            pending = store.pop(key, None)
-            if not pending:
-                return BATCH_CONFIRM_NONE.format(cmd=BATCH_CMD_NAME)
-
-            return await self._settle_batch(
-                event, group_id, user_id, cd_key, pending["parsed_list"],
-                essence_message_id=pending.get("message_id"),
-            )
 
         # Cooldown check（先查冷却，但等参数校验通过后才真正占用 —
         # 否则一条写错的指令会白白烧掉 600 秒冷却，改对了也发不出去）
@@ -270,16 +206,10 @@ class ScoreCommandsMixin:
                 "用法：批量录入 后粘贴结算文本\n"
                 "标准格式示例：批量录入 【玩家：XXX】【获得道具：铁剑】"
                 "【登神之路+16】【觐见之梯+2】【信仰点+100】\n"
-                "紧凑格式（每行一人；先预览，再发「批量录入 确认」才录入）：\n"
+                "紧凑格式（每行一人；转换结果可复制后再批量录入）：\n"
                 "批量录入 张三 铁剑 16 2 信仰点100\n"
                 "李四  14 2 信仰点-20"
             )
-
-        store = self._batch_pending_store()
-        # 新的非确认批量录入文本先作废该用户旧预览（含随后解析失败的情况），
-        # 避免用户改了输入却确认到更早的批次。
-        store.pop(key, None)
-        self._prune_expired_batches(store)
 
         if re.search(r'玩家[：:]', args):
             # 标准格式：保持原一步直录
@@ -290,8 +220,10 @@ class ScoreCommandsMixin:
                 event, group_id, user_id, cd_key, parsed_list
             )
 
-        # 紧凑格式：只转换 + 预览，不写库、不占冷却、不设精华
-        converted, conv_err = self.ladder_service.convert_compact_batch_text(args)
+        # 紧凑格式：只转换（读当前分）+ 输出多行标签块；不写库、不占冷却、不设精华
+        converted, conv_err = await self.ladder_service.convert_compact_batch_text(
+            group_id, args
+        )
         if conv_err:
             return f"解析失败：{conv_err}"
         if not converted:
@@ -299,26 +231,14 @@ class ScoreCommandsMixin:
         parsed_list, parse_err = self.ladder_service.parse_batch_scores(converted)
         if parse_err:
             return f"解析失败：{parse_err}"
-
-        store[key] = {
-            "parsed_list": parsed_list,
-            "created_at": time.time(),
-            "message_id": self._event_message_id(event),
-        }
-        return "\n".join([
-            BATCH_COMPACT_PREVIEW_HEADER.format(
-                count=len(parsed_list),
-                seconds=constants.BATCH_CONFIRM_TIMEOUT_SECONDS,
-            ),
-            converted,
-            BATCH_COMPACT_PREVIEW_FOOTER.format(cmd=BATCH_CMD_NAME),
-        ])
+        return converted
 
     async def _batch_add_score_impl(self, event: "AstrMessageEvent"):
         """批量录入积分。（注册在 main.py）
 
         含「玩家：」的标准结算文本直接写库（原逻辑）；
-        逐行紧凑格式只转换并预览，需再发「批量录入 确认」才真正写库。
+        逐行紧凑格式只转换为多行标签块返回，不写库、不占冷却、不设精华；
+        用户复制转换文本后再发「批量录入」才按标准格式写入。
         """
         group_id = self._get_group_id(event)
         user_id = str(event.get_sender_id())
@@ -333,12 +253,10 @@ class ScoreCommandsMixin:
         if reply is not None:
             yield event.plain_result(reply)
 
-    async def _try_set_essence(self, event: AstrMessageEvent,
-                               message_id=_USE_EVENT_MESSAGE_ID):
+    async def _try_set_essence(self, event: AstrMessageEvent):
         """尝试将批量录入消息设置为精华消息。失败时静默忽略。"""
         try:
-            if message_id is _USE_EVENT_MESSAGE_ID:
-                message_id = self._event_message_id(event)
+            message_id = self._event_message_id(event)
             # 获取消息 ID（AstrBot 统一消息对象）
             if not message_id:
                 return

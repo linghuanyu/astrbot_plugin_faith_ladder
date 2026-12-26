@@ -23,22 +23,6 @@ INVALID_ITEM_FORMAT = "未识别有效道具。格式：道具名*数量"
 BATCH_ALL_SUCCESS = "结算完成，{count} 人积分已变更。"
 BATCH_PARTIAL_SKIP = "结算完成：{success} 人积分已变更，{skip} 人不在本宇宙，已略过。"
 
-# ========== 紧凑格式批量录入（预览 → 确认） ==========
-BATCH_COMPACT_PREVIEW_HEADER = (
-    "已转换为标准格式（尚未录入，{count} 人，{seconds} 秒内有效）："
-)
-BATCH_COMPACT_PREVIEW_FOOTER = (
-    "确认无误请发送：{cmd} 确认"
-    "（再次发送{cmd}会作废本次预览）。"
-)
-BATCH_CONFIRM_NONE = (
-    "没有待确认的批量录入。请先把紧凑格式发给「{cmd}」预览，"
-    "核对后再发送「{cmd} 确认」。"
-)
-BATCH_CONFIRM_EXPIRED = (
-    "上次的批量录入预览已过期（{seconds} 秒），未写入任何数据。请重新发送紧凑格式。"
-)
-
 # ========== 冷却消息 ==========
 # 统一放在这里，避免同一条提示在不同指令里各写一遍、改一处漏一处。
 # 每个冷却窗口只在第一次被拦截时回一条，之后同一窗口内静默（见 cooldown.py）。

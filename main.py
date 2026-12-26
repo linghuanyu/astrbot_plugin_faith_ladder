@@ -90,7 +90,7 @@ except ImportError as e:
     "astrbot_plugin_faith_ladder",
     "custom",
     "双积分排名插件，登神之路+觐见之梯双榜展示，支持弃誓/立誓系统、批量录入、道具储物空间与赠送（手续费）、全群累计抽奖概率与诸神管理、祈愿试炼组队、QQ群管指令，文案取《诸神愚戏》原文用词，适用于社群活动积分管理。仅支持群聊使用。",
-    "4.3.0"
+    "4.3.1"
 )
 class FaithLadderPlugin(
     ScoreboardCommandsMixin,
@@ -128,9 +128,8 @@ class FaithLadderPlugin(
             config_getter=lambda: dict(self.config),
         )
         self.cooldown_manager = CooldownManager()
-        # 紧凑格式批量录入的待确认表与同用户串行锁（仅内存态；重启即清空）
-        self._pending_batch_confirm: dict = {}
-        self._pending_batch_locks: dict = {}
+        # 批量录入同用户串行锁（仅内存态；重启即清空）
+        self._batch_locks: dict = {}
 
         try:
             self.permission_service = PermissionService(

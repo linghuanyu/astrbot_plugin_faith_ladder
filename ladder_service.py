@@ -560,6 +560,8 @@ class LadderService:
     # 规则见 convert_compact_batch_text 的 docstring。
     _COMPACT_FAITH_LABEL = "信仰点"
     _COMPACT_NAME_DELIMS = "【】，,：:"
+    # 按名查玩家时的单批数量上限（SQLite 变量数有限，常见批量仍是一条 IN 查询）
+    _COMPACT_LOOKUP_CHUNK = 500
 
     @staticmethod
     def _parse_compact_int(token: str) -> Optional[int]:
@@ -575,30 +577,32 @@ class LadderService:
         except ValueError:
             return None
 
-    def convert_compact_batch_text(self, text: str) -> Tuple[Optional[str], Optional[str]]:
-        """把逐行紧凑格式转成标准【玩家：…】块文本；有坏行则整批报错。
+    async def convert_compact_batch_text(
+        self, group_id: str, text: str
+    ) -> Tuple[Optional[str], Optional[str]]:
+        """把逐行紧凑格式转成可复制回「批量录入」的多行标准标签块；有坏行则整批报错。
 
-        紧凑格式（每行一个玩家）：
-            玩家名 [道具...] 天梯分 觐见分 [信仰点N]
-        示例：
-            玩家1 道具1 16 2 信仰点100
-            玩家2 道具2 18 2
-            玩家3  14 2 信仰点-20
-        转换结果：
-            【玩家：玩家1】【获得道具：道具1】【登神之路+16】【觐见之梯+2】【信仰点+100】
+        紧凑格式（每行一个玩家）：`玩家名 [道具...] 天梯分 觐见分 [信仰点N]`，
+        例：`玩家1 道具1 16 2 信仰点100`。
+        转换结果（每标签一行，块后空一行）：
+            【玩家：玩家1】/【获得道具：道具1】/【信仰点+100】/【登神之路+16】/
+            【觐见之梯+2】/【当前登神之路得分：1016】/【当前觐见之梯得分：102】
 
         规则：
         - 天梯分/觐见分是增量（支持 +/- 与全角），必须写在剩余字段的最后两位。
-        - 信仰点必须带「信仰点」标签（信仰点100 / 信仰点+100 / 信仰点-20 /
-          信仰点 100；省略正号视为 +；信仰点0 不生成标签），可写在行内任意位置。
-        - 道具字段可留空/写「无」，沿用标准格式写法（等级、*N 数量、空格分隔多道具）；
-          纯数字 token 会拒绝（数量要写成 铁剑*2），避免被当成一件数字道具。
-        - 空行忽略；行号按传入文本的物理行计（含内部空行）。
-        - 返回 (标准格式文本, 错误)；没有任何非空行时返回 (None, None)。
+        - 信仰点必须带「信仰点」标签（信仰点100/+100/-20/ 100 等；0 不生成标签），
+          可写在行内任意位置。
+        - 道具可留空/写「无」，沿用标准格式写法（等级、*N 数量、空格分隔多道具）；
+          纯数字 token 会拒绝（数量要写成 铁剑*2）。
+        - 空行忽略；行号按物理行计。校验全部通过后才查库。
+        - 当前得分 = 转换时 DB 当前分 + 本行增量（负分/零增量照算），同批同一玩家
+          多行按文本顺序累加；玩家不在本群时省略两行当前得分，块尾追加
+          【未找到此玩家】。当前得分只是转换时快照，不参与解析。
+        - 返回 (转换文本, 错误)；没有任何非空行时返回 (None, None)。
         """
         # 只校验、不折叠玩家名/道具名：它们要按原文进库。删除/拆块分隔符也一律拒绝，
         # 否则一个紧凑 token 拼进标准块后可能多切出一个「玩家：」块。
-        blocks = []
+        entries: List[Dict[str, Any]] = []
         for lineno, raw_line in enumerate(text.splitlines(), 1):
             line = raw_line.strip()
             if not line:
@@ -693,21 +697,52 @@ class LadderService:
                         "（数量请写成「铁剑*2」；要写信仰点请用「信仰点100」）。"
                     )
 
-            item_text = " ".join(item_tokens)
-            block = f"【玩家：{name}】"
-            if item_text:
-                block += f"【获得道具：{item_text}】"
-            block += (
-                f"【登神之路{ladder_delta:+d}】"
-                f"【觐见之梯{pilgrimage_delta:+d}】"
-            )
-            if faith_delta:
-                block += f"【信仰点{faith_delta:+d}】"
-            blocks.append(block)
+            entries.append({
+                "name": name,
+                "item_text": " ".join(item_tokens),
+                "faith_delta": faith_delta,
+                "ladder_delta": ladder_delta,
+                "pilgrimage_delta": pilgrimage_delta,
+            })
 
-        if not blocks:
+        if not entries:
             return None, None
-        return "\n".join(blocks), None
+
+        # 校验全部通过后才查库（坏行不产生任何查询）；按名批量查一次/每批 500 人
+        unique_names = list(dict.fromkeys(e["name"] for e in entries))
+        players: Dict[str, Player] = {}
+        for i in range(0, len(unique_names), self._COMPACT_LOOKUP_CHUNK):
+            chunk = unique_names[i:i + self._COMPACT_LOOKUP_CHUNK]
+            players.update(await self.db.get_players_by_names(group_id, chunk))
+
+        # 同批同一玩家多行按文本顺序累加当前得分（与 batch_add_scores 顺序执行一致）
+        running: Dict[str, Tuple[int, int]] = {}
+        blocks: List[str] = []
+        for entry in entries:
+            name = entry["name"]
+            player = players.get(name)
+            lines = [f"【玩家：{name}】"]
+            if entry["item_text"]:
+                lines.append(f"【获得道具：{entry['item_text']}】")
+            if entry["faith_delta"]:
+                lines.append(f"【信仰点{entry['faith_delta']:+d}】")
+            lines.append(f"【登神之路{entry['ladder_delta']:+d}】")
+            lines.append(f"【觐见之梯{entry['pilgrimage_delta']:+d}】")
+            if player is None:
+                lines.append("【未找到此玩家】")
+            else:
+                base_ladder, base_pilgrimage = running.get(
+                    name, (player.ladder_score, player.pilgrimage_score)
+                )
+                new_ladder = base_ladder + entry["ladder_delta"]
+                new_pilgrimage = base_pilgrimage + entry["pilgrimage_delta"]
+                running[name] = (new_ladder, new_pilgrimage)
+                lines.append(f"【当前登神之路得分：{new_ladder}】")
+                lines.append(f"【当前觐见之梯得分：{new_pilgrimage}】")
+            blocks.append("\n".join(lines))
+
+        # 每名玩家块后空一行（含最后一块），方便复制后区分区块
+        return "\n\n".join(blocks) + "\n\n", None
 
     def parse_batch_scores(self, text: str) -> Tuple[List[Dict[str, Any]], Optional[str]]:
         """解析批量录入文本，提取玩家名、分数和道具。
